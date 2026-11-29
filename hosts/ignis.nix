@@ -44,6 +44,8 @@ with lib;
       "kvm"
     ];
 
+    nix.gc.automatic = false;
+
     # Luks remote unlock via ssh+tor
     mine.boot.remoteUnlock = true;
     boot.initrd.network.ssh.port = 4444;

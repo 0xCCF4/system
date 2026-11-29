@@ -97,7 +97,6 @@ in
     mine.persistence.enable = true;
 
     mine.autoUpdate.enable = true;
-    mine.autoUpdate.schedule = "daily";
     mine.autoUpdate.inputs = [
       "nixpkgs"
       "nixpkgs-stable"

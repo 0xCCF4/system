@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""box: run a command in a bubblewrap sandbox.
+"""box: run a coding agent in a bubblewrap sandbox.
 
-    box          run any command in the box
-    box-pi       run pi in the box: the pi-coding-agent of this package (--local: the pi from PATH)
-    box-claude   run claude in the box: the claude-code of this package (--local: the claude from PATH)
+    box                    pi
+    box --claude           claude
+    box --pi --claude      pi, with claude in the box too
+    box --claude --pi      claude, with pi in the box too
 
---cmd CMD replaces the program that runs: the agent's own (pi, claude) or the command
-of the generic launcher. CMD is split like a shell would (--cmd 'npx claude'). The rest
-stays: the state of the agent and the arguments after the options. The note goes out
-too, unless CMD runs the agent itself, because the flag that carries it belongs to the
-agent: `box-claude --cmd /bin/sh` gets a shell and no note.
-Without --local the bundled agent comes first in PATH, so `box-pi --cmd bash` gets pi too.
+The first agent flag picks the agent that starts (pi without one). A second one puts
+the other agent in the box as well: its state is mounted and its binary is on PATH,
+so the first agent can launch it. The agents are the ones of this package (--local:
+the ones from PATH).
+
+--cmd CMD replaces the program that runs. CMD is split like a shell would
+(--cmd 'npx claude'). The rest stays: the state of the agents and the arguments
+after the options. The note goes out too, unless CMD runs the agent itself, because
+the flag that carries it belongs to the agent: `box --claude --cmd /bin/sh` gets a
+shell and no note. Without --local the bundled agents come first in PATH, so
+`box --cmd bash` gets pi too.
 
 Writable: the current directory, the scratchpad of this project, the state of the
-agent (pi: ~/.pi, claude: ~/.claude and ~/.claude.json) and the paths of --rw.
+agents (pi: ~/.pi, claude: ~/.claude and ~/.claude.json) and the paths of --rw.
 The rest of $HOME is an empty directory that the box creates and deletes: writable,
 hidden and short-lived. It has to be writable, because an agent that saves its
 configuration atomically writes a lock and a temporary file beside the configuration
@@ -33,9 +39,22 @@ an empty /etc/ssh: ssh refuses a system config that the user namespace re-owns, 
 the sshd material of the host has no business in the box. --ssh needs the state of
 $HOME, so --no-home refuses it.
 
+With --desktop, programs in the box can open windows on the Wayland desktop. The box
+gets the compositor socket in a runtime directory of its own (WAYLAND_DISPLAY,
+XDG_RUNTIME_DIR), the GPU (/dev/dri, /run/opengl-driver and the parts of /sys that
+Mesa reads) and variables that make GTK, Qt, SDL, Firefox and Electron use Wayland.
+It gets no X11 and no D-Bus: an X client can read and type into every other window,
+and the session bus can start programs on the host (systemd --user), so either one
+would undo the box. Without D-Bus there are no portals: xdg-open and file choosers of
+the host do not work. A Wayland client can still read the clipboard while it has
+focus, and a compositor that offers privileged protocols to every client (wlroots
+screen capture, virtual keyboard: Hyprland does, unless its permission system
+restricts them) lets it see the screen or type into other windows.
+
 AGENT_SANDBOX=1, AGENT_SANDBOX_SCRATCHPAD and AGENT_SANDBOX_NETWORK tell an agent
 inside about the box (the sandbox extension of the /pi package reads them).
-AGENT_SANDBOX_SCRATCHPAD is absent with --no-home.
+AGENT_SANDBOX_SCRATCHPAD is absent with --no-home. AGENT_SANDBOX_DESKTOP=wayland
+marks --desktop.
 
 The four @...@ names are substituted at build time (see default.nix). Tests pass
 their own values, so the module also runs from a checkout.
@@ -63,8 +82,8 @@ BUNDLED_PI = "@bundledPi@"
 BUNDLED_CLAUDE = "@bundledClaude@"
 SHELL = "@shell@"
 
-# The binary of this package for each agent that brings one: `box-pi` and `box-claude`
-# run these without --local, whatever `pi` or `claude` means on the host.
+# The binary of this package for each agent: box runs these without --local, whatever
+# `pi` or `claude` means on the host.
 BUNDLED: dict[str, str] = {"pi": BUNDLED_PI, "claude": BUNDLED_CLAUDE}
 
 ENV_MARKER = "AGENT_SANDBOX"
@@ -81,6 +100,42 @@ SYSTEM_RO_BINDS = ("/usr", "/etc", "/lib", "/lib64", "/nix", "/run/current-syste
 # /etc/resolv.conf is a symlink into /run/systemd/resolve with systemd-resolved
 # (stub-resolv.conf: nameserver 127.0.0.53, reachable through the shared network).
 NET_RO_BINDS = ("/run/systemd/resolve",)
+# --desktop: what a Wayland client needs besides its socket, mounted when it exists.
+# The NixOS graphics drivers, and the parts of /sys through which Mesa finds the GPU
+# (without them it falls back to software rendering).
+DESKTOP_RO_BINDS = (
+    "/run/opengl-driver",
+    "/run/opengl-driver-32",
+    "/sys/dev",
+    "/sys/devices",
+    "/sys/bus",
+    "/sys/class",
+)
+# --desktop: the render nodes of the GPU
+DESKTOP_DEV_BINDS = ("/dev/dri",)
+# --desktop: host variables that style the windows, passed in when set
+DESKTOP_PASSTHROUGH_ENV = (
+    "XDG_DATA_DIRS",  # icons, themes and GSettings schemas
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+    "XCURSOR_PATH",
+    "GTK_THEME",
+    "QT_QPA_PLATFORMTHEME",
+)
+# --desktop: toolkits use Wayland, not X11. The box has no X server, so a toolkit that
+# fell back to X11 would just fail.
+DESKTOP_ENV = (
+    ("XDG_SESSION_TYPE", "wayland"),
+    ("GDK_BACKEND", "wayland"),
+    ("QT_QPA_PLATFORM", "wayland"),
+    ("SDL_VIDEODRIVER", "wayland"),
+    ("CLUTTER_BACKEND", "wayland"),
+    ("MOZ_ENABLE_WAYLAND", "1"),
+    ("NIXOS_OZONE_WL", "1"),  # NixOS' Electron and Chromium wrappers
+    ("ELECTRON_OZONE_PLATFORM_HINT", "wayland"),
+    ("_JAVA_AWT_WM_NONREPARENTING", "1"),
+)
+ENV_DESKTOP = "AGENT_SANDBOX_DESKTOP"
 # Host variables that go in without --env (LOCALE_ARCHIVE: NixOS' glibc finds the
 # locales only through it). TERM has a default of its own.
 PASSTHROUGH_ENV = (
@@ -103,13 +158,23 @@ class BoxError(Exception):
 
 
 class BoxAction(argparse.Action):
-    """A flag of the launcher. It also says what the shells complete after it."""
+    """A flag of the launcher. It also says what the shells complete after it.
 
-    def __init__(self, option_strings, dest, complete="", **kwargs):
+    An agent flag (--pi, --claude) appends its agent to `agents`, so the order of the
+    flags survives the parse: the first one starts.
+    """
+
+    def __init__(self, option_strings, dest, complete="", agent="", **kwargs):
         super().__init__(option_strings, dest, **kwargs)
         self.complete = complete
+        self.agent = agent
 
     def __call__(self, parser, namespace, values, option_string=None):
+        if self.agent:
+            agents = list(getattr(namespace, "agents", None) or [])
+            agents.append(self.agent)
+            setattr(namespace, "agents", agents)
+            return
         if self.nargs == 0:
             setattr(namespace, self.dest, True)
             return
@@ -129,22 +194,25 @@ class Flag:
     help: str
     value: str = ""  # the metavar when the flag takes an argument
     complete: str = ""  # "path", "env" or "command": what the shell completions offer
-    agents: tuple[str, ...] = ()  # the agents that accept it; empty: every command
+    agent: str = ""  # an agent flag: the agent it picks (first flag starts, later ones join)
 
     @property
     def dest(self) -> str:
         return self.name.replace("-", "_")
 
-    def accepts(self, agent: str) -> bool:
-        return not self.agents or agent in self.agents
-
 
 FLAGS: tuple[Flag, ...] = (
     Flag(
-        "local",
-        "run the agent from PATH, not the one of this package",
-        agents=("pi", "claude"),
+        "pi",
+        "pi: the first agent flag starts its agent (default: pi), a second one adds it to the box",
+        agent="pi",
     ),
+    Flag(
+        "claude",
+        "claude: the first agent flag starts its agent, a second one adds it to the box",
+        agent="claude",
+    ),
+    Flag("local", "run the agents from PATH, not the ones of this package"),
     Flag(
         "cmd",
         "run CMD instead of the program of the agent; state and arguments stay",
@@ -168,6 +236,10 @@ FLAGS: tuple[Flag, ...] = (
     Flag("no-net", "no network in the box"),
     Flag("ssh", "give the box its own ~/.ssh, kept on the host as ~/.ssh/box"),
     Flag("tmpfs", "keep /tmp and $HOME in memory, not on disk under /tmp/box"),
+    Flag(
+        "desktop",
+        "let programs open windows on the Wayland desktop (socket and GPU; no X11, no D-Bus)",
+    ),
     Flag("print", "print the bubblewrap command line and exit"),
 )
 
@@ -180,49 +252,69 @@ class Agent:
     """What the launcher has to know about one agent, and nothing else."""
 
     name: str
-    summary: str
     state_dirs: tuple[str, ...] = ()  # under $HOME: created and bound rw
     state_files: tuple[str, ...] = ()  # under $HOME: created when missing, bound rw
-    command: tuple[str, ...] = ()  # from PATH inside the box
-    bundled: bool = False  # runs the package's own binary by default, --local: from PATH
+    command: tuple[str, ...] = ()  # from PATH inside the box (--local)
     note: str = ""  # notes/<name>.txt, appended when the command runs the agent
     note_no_home: str = ""  # the variant for --no-home
     note_flag: str = ""  # the flag the agent takes the note with
     session_dir_env: str = ""  # the variable that moves the session folder into the workspace
     env: tuple[tuple[str, str], ...] = ()  # fixed variables for the agent inside the box
+    companions: tuple[str, ...] = ()  # the other agents in the box, also on PATH
 
 
 AGENTS: dict[str, Agent] = {
     "pi": Agent(
         name="pi",
-        summary="Run pi in a bubblewrap sandbox. The agent sees the current directory and ~/.pi.",
         state_dirs=(".pi",),
         command=("pi",),
-        bundled=True,
         session_dir_env="PI_CODING_AGENT_SESSION_DIR",
         env=(("PI_TELEMETRY", "0"),),  # no install or update telemetry, no attribution headers
     ),
     "claude": Agent(
         name="claude",
-        summary=(
-            "Run claude in a bubblewrap sandbox. The agent sees the current directory, "
-            "~/.claude and ~/.claude.json, and it gets a note about the box as its system "
-            "prompt addition."
-        ),
         state_dirs=(".claude",),
         state_files=(".claude.json",),
         command=("claude",),
-        bundled=True,
         note="claude.txt",
         note_no_home="claude-no-home.txt",
         note_flag="--append-system-prompt",
     ),
 }
 
-# The command names of the package, and the agent behind each.
-PROGS: dict[str, str] = {"box-pi": "pi", "box-claude": "claude"}
+# The agent that starts without an agent flag.
+DEFAULT_AGENT = "pi"
 
-GENERIC_SUMMARY = "Run a command in a bubblewrap sandbox. The command sees the current directory."
+SUMMARY = (
+    "Run a coding agent in a bubblewrap sandbox: pi by default. The first agent flag "
+    "picks the agent that starts, a second one puts the other agent in the box too "
+    "(its state mounted, its binary on PATH), so the first can launch it."
+)
+
+
+def unique(items: Sequence[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(items))
+
+
+def combined(names: Sequence[str]) -> Agent:
+    """The agent that starts (the first name), with the state and setup of all of them.
+
+    The command, the note and the bundled binary stay those of the first agent. The
+    state paths, the fixed variables and the session folder come from every agent, so
+    the others find their state and settings when the first one launches them. One
+    name gives that agent unchanged.
+    """
+    agents = [AGENTS[name] for name in unique(names)]
+    first = agents[0]
+    return dataclasses.replace(
+        first,
+        state_dirs=unique([d for a in agents for d in a.state_dirs]),
+        state_files=unique([f for a in agents for f in a.state_files]),
+        # the first agent wins a variable that two of them set
+        env=tuple(dict((k, v) for a in reversed(agents) for k, v in a.env).items()),
+        session_dir_env=next((a.session_dir_env for a in agents if a.session_dir_env), ""),
+        companions=tuple(a.name for a in agents[1:]),
+    )
 
 
 # ------------------------------------------------------------------------- the plan
@@ -239,8 +331,10 @@ class Options:
     no_home: bool = False
     ssh: bool = False  # --ssh: the box keeps its own ~/.ssh on the host
     tmpfs: bool = False
+    desktop: bool = False  # --desktop: the Wayland socket and the GPU
     print_only: bool = False
-    local: bool = False  # --local: the agent from PATH, not the bundled one
+    local: bool = False  # --local: the agents from PATH, not the bundled ones
+    agents: tuple[str, ...] = ()  # the agent flags in order: the first one starts
     cmd: tuple[str, ...] = ()  # --cmd, split: replaces the program
     command: tuple[str, ...] = ()
 
@@ -322,10 +416,17 @@ def agent_paths(agent: Agent, home: str) -> tuple[str, ...]:
 
 
 def note_text(agent: Agent, notes_dir: str, no_home: bool) -> str:
+    """The note of the agent. @state@ in it lists the workspace and the state directories."""
     name = agent.note_no_home if no_home else agent.note
     if not name:
         return ""
-    return Path(notes_dir, name).read_text(encoding="utf-8").strip()
+    text = Path(notes_dir, name).read_text(encoding="utf-8").strip()
+    paths = ["the current directory", *(f"~/{d}" for d in agent.state_dirs)]
+    state = paths[0] if len(paths) == 1 else f"{', '.join(paths[:-1])} and {paths[-1]}"
+    text = text.replace("@state@", state)
+    if agent.companions:
+        text += f" The sandbox also holds {' and '.join(agent.companions)}: you can run it from here."
+    return text
 
 
 def runs_agent(agent: Agent, command: Sequence[str]) -> bool:
@@ -338,26 +439,20 @@ def runs_agent(agent: Agent, command: Sequence[str]) -> bool:
     return any(Path(word).name in agent.command for word in command)
 
 
-def bundled_program(
-    agent: Agent | None,
-    options: Options,
-    bundled: Mapping[str, str],
-) -> str:
+def bundled_program(agent: Agent, options: Options, bundled: Mapping[str, str]) -> str:
     """The binary of this package for the agent, or "" when the agent comes from PATH."""
-    if agent is None or not agent.bundled or options.local:
+    if options.local:
         return ""
     return bundled.get(agent.name, "")
 
 
 def command_for(
-    agent: Agent | None,
+    agent: Agent,
     options: Options,
     notes_dir: str,
     bundled: Mapping[str, str] = BUNDLED,
 ) -> list[str]:
     """The command inside the box: the agent (or --cmd), its note, then its own arguments."""
-    if agent is None:
-        return list(options.cmd) + list(options.command)
     program = bundled_program(agent, options, bundled)
     if options.cmd:
         command = list(options.cmd)
@@ -372,13 +467,13 @@ def command_for(
     return command + list(options.command)
 
 
-def prepare(agent: Agent | None, options: Options, box: Box) -> str | None:
+def prepare(agent: Agent, options: Options, box: Box) -> str | None:
     """Create the host paths that the box binds: the agent state, the scratchpad, the cache.
 
     Returns the directory that becomes /tmp in the box, with the empty home beside it,
     or None with --tmpfs.
     """
-    if agent is not None and not options.no_home:
+    if not options.no_home:
         for name in agent.state_dirs:
             Path(box.home, name).mkdir(parents=True, exist_ok=True)
         for name in agent.state_files:
@@ -401,26 +496,56 @@ def prepare(agent: Agent | None, options: Options, box: Box) -> str | None:
     return temp
 
 
+@dataclass(frozen=True)
+class Wayland:
+    """--desktop: the compositor socket of the host and where it goes in the box."""
+
+    socket: str  # the host path of the socket
+    runtime: str  # XDG_RUNTIME_DIR in the box: a fresh directory that holds only the socket
+    name: str  # WAYLAND_DISPLAY in the box
+
+
+def wayland(host_env: Mapping[str, str]) -> Wayland:
+    """The Wayland socket of the session that runs box. WAYLAND_DISPLAY may be absolute."""
+    display = host_env.get("WAYLAND_DISPLAY", "")
+    runtime = host_env.get("XDG_RUNTIME_DIR", "")
+    if not display:
+        raise BoxError("--desktop needs a Wayland session, and WAYLAND_DISPLAY is not set.")
+    if display.startswith("/"):
+        socket = display
+        runtime = runtime or os.path.dirname(display)
+    elif runtime:
+        socket = f"{runtime}/{display}"
+    else:
+        raise BoxError("--desktop needs XDG_RUNTIME_DIR to find the Wayland socket.")
+    return Wayland(socket=socket, runtime=runtime, name=os.path.basename(socket))
+
+
 def environment(
     options: Options,
     box: Box,
     shell: str,
     host_env: Mapping[str, str],
-    agent: Agent | None = None,
+    agent: Agent,
     bundled: Mapping[str, str] = BUNDLED,
 ) -> list[tuple[str, str]]:
     """The environment inside the box. The host environment does not leak in."""
     values: list[tuple[str, str]] = [(ENV_MARKER, "1")]
-    # the bundled agent first in PATH, so it is also what `pi` means in a --cmd shell
-    bundled_bin = ""
-    program = bundled_program(agent, options, bundled)
-    if program.startswith("/"):
-        bundled_bin = os.path.dirname(program) + ":"
-    if agent is not None and agent.session_dir_env:
+    # the bundled agents first in PATH: the one that starts, then the others in the box.
+    # So they are what `pi` and `claude` mean in a --cmd shell, and what the first agent
+    # finds when it launches another.
+    programs = [
+        bundled_program(AGENTS[name], options, bundled)
+        for name in (agent.name, *agent.companions)
+    ]
+    bundled_bin = "".join(
+        f"{directory}:"
+        for directory in unique([os.path.dirname(p) for p in programs if p.startswith("/")])
+    )
+    if agent.session_dir_env:
         # sessions stay with the workspace: <workspace>/.pi/sessions
         values.append((agent.session_dir_env, f"{box.cwd}/.pi/sessions"))
-    if agent is not None:
-        values += list(agent.env)
+    values += list(agent.env)
     if box.scratchpad:
         values.append((ENV_SCRATCHPAD, box.scratchpad))
     values += [
@@ -451,7 +576,17 @@ def environment(
         ("NIX_CONFIG", "extra-experimental-features = nix-command flakes"),
         ("NIX_PATH", "nixpkgs=flake:nixpkgs"),
     ]
-    for name in (*PASSTHROUGH_ENV, *options.pass_env):
+    passthrough = PASSTHROUGH_ENV
+    if options.desktop:
+        display = wayland(host_env)
+        values += [
+            (ENV_DESKTOP, "wayland"),
+            ("WAYLAND_DISPLAY", display.name),
+            ("XDG_RUNTIME_DIR", display.runtime),
+            *DESKTOP_ENV,
+        ]
+        passthrough += DESKTOP_PASSTHROUGH_ENV
+    for name in (*passthrough, *options.pass_env):
         value = host_env.get(name)
         if value:
             values.append((name, value))
@@ -459,7 +594,7 @@ def environment(
 
 
 def plan(
-    agent: Agent | None,
+    agent: Agent,
     options: Options,
     box: Box,
     shell: str,
@@ -487,6 +622,18 @@ def plan(
         "--dev",
         "/dev",
     ]
+    if options.desktop:
+        display = wayland(host_env)
+        # a private runtime directory with nothing but the compositor socket: no D-Bus,
+        # no pipewire, no other socket of the session
+        argv += ["--perms", "0700", "--dir", display.runtime]
+        argv += ["--ro-bind", display.socket, f"{display.runtime}/{display.name}"]
+        for path in DESKTOP_RO_BINDS:
+            if exists(path):
+                argv += ["--ro-bind", path, path]
+        for path in DESKTOP_DEV_BINDS:
+            if exists(path):
+                argv += ["--dev-bind", path, path]
     if box.temp:
         # /tmp is a host directory, removed when the box exits
         argv += ["--bind", box.temp, "/tmp"]
@@ -497,7 +644,7 @@ def plan(
         argv += ["--tmpfs", "/tmp", "--tmpfs", box.home]
     writable = [absolute(path, box.cwd) for path in options.rw]
     readable = [absolute(path, box.cwd) for path in options.ro]
-    if agent is not None and not options.no_home:
+    if not options.no_home:
         writable += list(agent_paths(agent, box.home))
     for path in writable:
         argv += ["--bind", path, path]
@@ -529,38 +676,22 @@ def variable_name(text: str) -> str:
     return text
 
 
-def build_parser(prog: str, agent: Agent | None) -> argparse.ArgumentParser:
-    """The parser of one command name, built from FLAGS."""
-    parser = argparse.ArgumentParser(
-        prog=prog,
-        description=agent.summary if agent else GENERIC_SUMMARY,
-        epilog=None
-        if agent
-        else (
-            "The state of an agent (pi: ~/.pi, claude: ~/.claude) does not carry over: "
-            "use box-pi or box-claude for that."
-        ),
+def build_parser(prog: str = "box") -> argparse.ArgumentParser:
+    """The parser of box, built from FLAGS."""
+    parser = argparse.ArgumentParser(prog=prog, description=SUMMARY)
+    parser.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        metavar="ARG",
+        help="arguments for the agent (everything after --)",
     )
-    if agent:
-        parser.add_argument(
-            "command",
-            nargs=argparse.REMAINDER,
-            metavar="ARG",
-            help=f"arguments for {agent.name} (everything after --)",
-        )
-    else:
-        parser.add_argument(
-            "command",
-            nargs=argparse.REMAINDER,
-            metavar="COMMAND",
-            help="the command to run in the box",
-        )
     for flag in FLAGS:
         settings = {
             "action": BoxAction,
             "dest": flag.dest,
             "complete": flag.complete,
-            "help": flag.help if flag.accepts(agent.name if agent else "") else argparse.SUPPRESS,
+            "agent": flag.agent,
+            "help": flag.help,
         }
         if flag.value:
             settings["metavar"] = flag.value
@@ -573,7 +704,7 @@ def build_parser(prog: str, agent: Agent | None) -> argparse.ArgumentParser:
 
 @dataclass(frozen=True)
 class Option:
-    """One option of a command name, as its parser holds it."""
+    """One option of box, as its parser holds it."""
 
     strings: tuple[str, ...]
     help: str
@@ -582,16 +713,14 @@ class Option:
     complete: str = ""  # "path", "env" or "command": what the shells offer after it
 
 
-def interface(prog: str) -> tuple[Option, ...]:
-    """The options one command name accepts, read from the parser that defines them.
+def interface(prog: str = "box") -> tuple[Option, ...]:
+    """The options of box, read from the parser that defines them.
 
-    This is the single source of the shell completions: a flag that the command does
-    not take stays out, because its help is SUPPRESS in that parser.
+    This is the single source of the shell completions.
     """
-    agent = AGENTS.get(PROGS.get(prog, ""))
     options = []
-    for action in build_parser(prog, agent)._actions:
-        if not action.option_strings or action.help == argparse.SUPPRESS:
+    for action in build_parser(prog)._actions:
+        if not action.option_strings:
             continue
         options.append(
             Option(
@@ -627,8 +756,10 @@ def options_from(namespace: argparse.Namespace) -> Options:
         no_home=bool(namespace.no_home),
         ssh=bool(namespace.ssh),
         tmpfs=bool(namespace.tmpfs),
+        desktop=bool(namespace.desktop),
         print_only=bool(namespace.print),
         local=bool(namespace.local),
+        agents=unique(getattr(namespace, "agents", None) or [DEFAULT_AGENT]),
         cmd=cmd,
         command=tuple(command),
     )
@@ -657,18 +788,16 @@ def main(
         # USER is not set in every login (ssh without SendEnv, cron, containers)
         host_env["USER"] = getpass.getuser()
     name = prog or os.path.basename(sys.argv[0])
-    agent = AGENTS.get(PROGS.get(name, ""))
     if notes_dir is None:
         notes_dir = str(Path(__file__).resolve().parent.parent / "share/box/notes")
     try:
-        namespace = build_parser(name, agent).parse_args(argv)
+        namespace = build_parser(name).parse_args(argv)
         options = options_from(namespace)
-        if options.local and (agent is None or not agent.bundled):
-            raise BoxError("--local needs box-pi or box-claude, the commands that bring an agent.")
         if options.ssh and options.no_home:
             raise BoxError("--ssh needs the home directory, so it refuses --no-home.")
-        if agent is None and not (options.cmd or options.command):
-            raise BoxError("no command given (see --help)")
+        if options.desktop and not exists(wayland(host_env).socket):
+            raise BoxError(f"--desktop: no Wayland socket at {wayland(host_env).socket}.")
+        agent = combined(options.agents)
         box = resolve(options, host_env, cwd)
         check_workspace(box)
         check_paths(options, box.cwd, exists)

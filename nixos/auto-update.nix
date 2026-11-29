@@ -15,7 +15,7 @@ with lib;
       };
       schedule = mkOption {
         type = str;
-        default = "daily";
+        default = "*-*-* 02:00:00";
         description = "systemd timer schedule";
       };
       inputs = mkOption {

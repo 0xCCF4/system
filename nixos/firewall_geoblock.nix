@@ -170,12 +170,22 @@ with lib;
         runtimeInputs = [ pkgs.curl pkgs.gnutar pkgs.gzip pkgs.coreutils ];
         text = ''
           WORK="$(mktemp -d -t geoblock-fetch.XXXXXXXXXX)"
-          trap 'rm -rf "$WORK"' EXIT
+          # Final status line, also printed when `set -e` aborts the script.
+          finish() {
+            rc=$?
+            rm -rf "$WORK"
+            if [ "$rc" -eq 0 ]; then
+              echo "[geoblock-fetch] OK: zone lists updated"
+            else
+              echo "[geoblock-fetch] FAILED (exit $rc): zone lists unchanged" >&2
+            fi
+          }
+          trap finish EXIT
 
           echo "[geoblock-fetch] downloading zone lists"
           # At boot the Persistent= timer fires right away, often before the local resolver
           # (dnscrypt-proxy, which first fetches its resolver list) answers: retry every
-          # error, DNS failures included, for up to 5 minutes.
+          # error, DNS failures included, up to 50 attempts (at least 12.5 minutes).
           #
           # ipdeny resets large transfers at random offsets (curl error 56 "connection
           # reset by peer", or 92 with HTTP/2).  A plain retry restarts the tarball from
@@ -197,7 +207,7 @@ with lib;
                 return 0
               fi
               tries=$((tries + 1))
-              if [ "$tries" -ge 20 ]; then
+              if [ "$tries" -ge 50 ]; then
                 echo "[geoblock-fetch] giving up on $url after $tries attempts" >&2
                 return 1
               fi
@@ -237,7 +247,6 @@ with lib;
             rm -rf "$CACHE/$zone.old"
           done
 
-          echo "[geoblock-fetch] done"
           # Signal the geoblock-cache.path unit that the zone data changed.
           # That unit starts geoblock-update-set.service to repopulate the
           # nftables sets.  This service runs as the unprivileged `geoblock`
