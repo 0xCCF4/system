@@ -278,15 +278,20 @@ in
 
       todoScript = pkgs.writeShellScriptBin "todo-status" ''
         ${getExe config.programs.todoman.package} --porcelain list ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.todoLists} | ${getExe pkgs.jq} -c '
+          # Marker in the strictly monospaced Nerd Font variant, so glyph and
+          # blank (no priority) are the same width and summaries line up.
+          # Same glyphs as `todo list` (codicons triangle-up, circle-filled,
+          # triangle-down); see parts/patches/todoman-sort-deadline.patch.
+          def mono(s): "<span font_family=\"FiraCode Nerd Font Mono\"\(s)</span> ";
           def priority_marker:
             if .priority == 0 then
-              "<span alpha=\"1\"></span> "
+              mono("> ")
             elif .priority <= 4 then
-              "<span foreground=\"#${config.lib.stylix.colors.base08-hex}\"></span> "
+              mono(" foreground=\"#${config.lib.stylix.colors.base08-hex}\">")
             elif .priority == 5 then
-              "<span foreground=\"#${config.lib.stylix.colors.base0D-hex}\"></span> "
+              mono(" foreground=\"#${config.lib.stylix.colors.base0D-hex}\">")
             else
-              "<span foreground=\"#${config.lib.stylix.colors.base0B-hex}\"></span> "
+              mono(" foreground=\"#${config.lib.stylix.colors.base0B-hex}\">")
             end;
           def fmt_line:
             "\(.due | localtime | strftime("%a %H:%M"))  \(priority_marker)\(.summary)";
@@ -1100,7 +1105,7 @@ in
           * {
               border: none;
               border-radius: 0px;
-              font-family: "JetBrainsMono Nerd Font";
+              font-family: "FiraCode Nerd Font";
               font-weight: bold;
               font-size: 14px;
               min-height: 0px;

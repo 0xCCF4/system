@@ -1,6 +1,14 @@
 --- a/todoman/cli.py
 +++ b/todoman/cli.py
-@@ -182,7 +182,7 @@
+@@ -9,6 +9,7 @@
+ from collections.abc import Iterator
+ from contextlib import contextmanager
+ from datetime import date
++from datetime import datetime
+ from datetime import timedelta
+ from functools import cached_property
+ from os.path import isdir
+@@ -182,7 +183,7 @@
      for field in fields:
          field = field.removeprefix("-")
  
@@ -9,7 +17,7 @@
              raise click.BadParameter(f"Unknown field '{field}'")
  
      return fields
-@@ -687,6 +687,8 @@
+@@ -687,6 +688,8 @@
      help=(
          "Sort tasks using fields like : "
          '"start", "due", "priority", "created_at", "percent_complete" etc.'
@@ -18,6 +26,158 @@
          "\nFor all fields please refer to: "
          "<https://todoman.readthedocs.io/en/stable/usage.html> "
      ),
+@@ -770,4 +773,32 @@
+     kwargs["categories"] = kwargs.pop("category")
+ 
+     todos = ctx.db.todos(**kwargs)
+-    click.echo(ctx.formatter.compact_multiple(todos, hide_list))
++
++    sort = kwargs.get("sort") or ()
++    if ctx.formatter_class == formatters.PorcelainFormatter or not any(
++        s.removeprefix("-") == "deadline" for s in sort
++    ):
++        click.echo(ctx.formatter.compact_multiple(todos, hide_list))
++        return
++
++    # --sort deadline: separate overdue, today, upcoming and undated with a
++    # rule, like the waybar todo tooltip.
++    now = datetime.now()
++    tomorrow = (now + timedelta(days=1)).replace(
++        hour=0, minute=0, second=0, microsecond=0
++    )
++
++    def group(todo: Todo) -> int:
++        due = todo.due
++        if due is None:
++            return 3
++        if not isinstance(due, datetime):
++            due = datetime.combine(due, datetime.min.time())
++        ts = due.timestamp()
++        if ts < now.timestamp():
++            return 0
++        if ts < tomorrow.timestamp():
++            return 1
++        return 2
++
++    click.echo(ctx.formatter.compact_multiple(todos, hide_list, group_key=group))
+--- a/todoman/formatters.py
++++ b/todoman/formatters.py
+@@ -4,6 +4,7 @@
+ import json
+ from abc import ABC
+ from abc import abstractmethod
++from collections.abc import Callable
+ from collections.abc import Iterable
+ from datetime import date
+ from datetime import datetime
+@@ -119,11 +120,24 @@
+     def compact(self, todo: Todo) -> str:
+         return self.compact_multiple([todo])
+ 
+-    def compact_multiple(self, todos: Iterable[Todo], hide_list: bool = False) -> str:
+-        # TODO: format lines fuidly and drop the table
+-        # it can end up being more readable when too many columns are empty.
+-        # show dates that are in the future in yellow (in 24hs) or grey (future)
++    def compact_multiple(
++        self,
++        todos: Iterable[Todo],
++        hide_list: bool = False,
++        group_key: Callable[[Todo], object] | None = None,
++    ) -> str:
++        """Ids are right-aligned and due dates padded to a common width, so
++        every column starts at the same offset. With group_key, a rule
++        separates consecutive todos whose keys differ."""
++        todos = list(todos)
++        id_width = max((len(str(t.id)) for t in todos), default=0)
++        due_width = max(
++            (len(str(self.format_datetime(t.due) or "(no due date)")) for t in todos),
++            default=0,
++        )
++
+         table = []
++        keys = []
+         for todo in todos:
+             completed = "X" if todo.is_completed else " "
+             percent = todo.percent_complete or ""
+@@ -137,10 +151,11 @@
+ 
+             priority = click.style(
+                 self.format_priority_compact(todo.priority),
+-                fg="magenta",
++                fg=self._priority_colour(todo.priority),
+             )
+ 
+-            due = self.format_datetime(todo.due) or "(no due date)"
++            due = str(self.format_datetime(todo.due) or "(no due date)")
++            due = due.ljust(due_width)
+             due_colour = self._due_colour(todo)
+             if due_colour:
+                 due = click.style(str(due), fg=due_colour)
+@@ -155,16 +170,23 @@
+ 
+                 summary = f"{todo.summary} {self.format_database(todo.list)}{percent}"
+ 
+-            # TODO: add spaces on the left based on max todos"
+-
+-            # FIXME: double space when no priority
+-            # split into parts to satisfy linter line too long
+             table.append(
+-                f"[{completed}] {todo.id} {priority} {due} "
++                f"[{completed}] {str(todo.id).rjust(id_width)} {priority} {due} "
+                 f"{recurring}{summary}{categories}"
+             )
++            if group_key is not None:
++                keys.append(group_key(todo))
++
++        if group_key is None or not table:
++            return "\n".join(table)
+ 
+-        return "\n".join(table)
++        rule = "─" * max(len(click.unstyle(line)) for line in table)
++        out = [table[0]]
++        for prev, key, line in zip(keys, keys[1:], table[1:]):
++            if key != prev:
++                out.append(rule)
++            out.append(line)
++        return "\n".join(out)
+ 
+     def _due_colour(self, todo: Todo) -> str:
+         now = self.now if isinstance(todo.due, datetime) else self.now.date()
+@@ -239,17 +261,30 @@
+         raise ValueError("priority is an invalid value")
+ 
+     def format_priority_compact(self, priority: int | None) -> str:
++        # Same markers as the waybar todo tooltip (codicons: triangle-up,
++        # circle-filled, triangle-down); a blank of equal width when unset
++        # keeps the columns aligned. Colour: see _priority_colour.
+         if not priority:
+-            return ""
++            return " "
+         if 1 <= priority <= 4:
+-            return "!!!"
++            return "\uEB71"
+         if priority == 5:
+-            return "!!"
++            return "\uEA71"
+         if 6 <= priority <= 9:
+-            return "!"
++            return "\uEB6E"
+ 
+         raise ValueError("priority is an invalid value")
+ 
++    def _priority_colour(self, priority: int | None) -> str | None:
++        # Terminal red/blue/green = stylix base08/base0D/base0B, as in waybar.
++        if not priority:
++            return None
++        if priority <= 4:
++            return "red"
++        if priority == 5:
++            return "blue"
++        return "green"
++
+     def parse_datetime(self, dt: str | None) -> date | None:
+         if not dt:
+             return None
 --- a/todoman/model.py
 +++ b/todoman/model.py
 @@ -833,7 +833,27 @@
@@ -49,3 +209,96 @@
                      order_items.append(f" {s[1:]} ASC")
                  else:
                      order_items.append(f" {s} DESC")
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -485,11 +485,11 @@
+     due_str = due.strftime("%Y-%m-%d")
+     if hours == 72:
+         expected = (
+-            f"[ ] 1 \x1b[35m\x1b[0m \x1b[37m{due_str}\x1b[0m aaa @default\x1b[0m\n"
++            f"[ ] 1  \x1b[0m \x1b[37m{due_str}\x1b[0m aaa @default\x1b[0m\n"
+         )
+     else:
+         expected = (
+-            f"[ ] 1 \x1b[35m\x1b[0m \x1b[31m{due_str}\x1b[0m aaa @default\x1b[0m\n"
++            f"[ ] 1  \x1b[0m \x1b[31m{due_str}\x1b[0m aaa @default\x1b[0m\n"
+         )
+     assert result.output == expected
+ 
+@@ -500,16 +500,16 @@
+     result = runner.invoke(cli, ["--color", "always"], color=True)
+     assert (
+         result.output.strip()
+-        == "[ ] 1 \x1b[35m\x1b[0m \x1b[31m2007-03-22\x1b[0m YARR! @default\x1b[0m"
++        == "[ ] 1  \x1b[0m \x1b[31m2007-03-22\x1b[0m YARR! @default\x1b[0m"
+     )
+     result = runner.invoke(cli, color=True)
+     assert (
+         result.output.strip()
+-        == "[ ] 1 \x1b[35m\x1b[0m \x1b[31m2007-03-22\x1b[0m YARR! @default\x1b[0m"
++        == "[ ] 1  \x1b[0m \x1b[31m2007-03-22\x1b[0m YARR! @default\x1b[0m"
+     )
+ 
+     result = runner.invoke(cli, ["--color", "never"], color=True)
+-    assert result.output.strip() == "[ ] 1  2007-03-22 YARR! @default"
++    assert result.output.strip() == "[ ] 1   2007-03-22 YARR! @default"
+ 
+ 
+ def test_flush(
+@@ -1010,7 +1010,7 @@
+     todo_factory(summary="harhar\n", priority=1)
+ 
+     result = runner.invoke(cli, ["show", "1"])
+-    assert "!!!" in result.output
++    assert "\uEB71" in result.output
+ 
+ 
+ def test_priority(runner: CliRunner) -> None:
+@@ -1018,7 +1018,7 @@
+         cli, ["new", "-l", "default", "--priority", "high", "Priority Test"]
+     )
+ 
+-    assert "!!!" in result.output
++    assert "\uEB71" in result.output
+ 
+ 
+ def test_porcelain_precedence(runner: CliRunner, tmpdir: py.path.local) -> None:
+--- a/tests/test_formatter.py
++++ b/tests/test_formatter.py
+@@ -80,13 +80,13 @@
+ 
+ 
+ def test_format_priority_compact(default_formatter: DefaultFormatter) -> None:
+-    assert default_formatter.format_priority_compact(None) == ""
+-    assert default_formatter.format_priority_compact(0) == ""
+-    assert default_formatter.format_priority_compact(5) == "!!"
++    assert default_formatter.format_priority_compact(None) == " "
++    assert default_formatter.format_priority_compact(0) == " "
++    assert default_formatter.format_priority_compact(5) == "\uEA71"
+     for i in range(1, 5):
+-        assert default_formatter.format_priority_compact(i) == "!!!"
++        assert default_formatter.format_priority_compact(i) == "\uEB71"
+     for i in range(6, 10):
+-        assert default_formatter.format_priority_compact(i) == "!"
++        assert default_formatter.format_priority_compact(i) == "\uEB6E"
+ 
+     with pytest.raises(ValueError, match="priority is an invalid value"):
+         assert default_formatter.format_priority_compact(12)
+@@ -114,7 +114,7 @@
+     # TODO:use formatter instead of runner?
+     result = runner.invoke(cli, ["show", "1"])
+     expected = [
+-        "[ ] 1  (no due date) YARR! @default",
++        "[ ] 1   (no due date) YARR! @default",
+         "",
+         "Description:",
+         "Test detailed formatting",
+@@ -202,7 +202,7 @@
+     assert todo.list
+     assert (
+         default_formatter.compact_multiple([todo])
+-        == "[ ] 1 \x1b[35m\x1b[0m \x1b[37m(no due date)\x1b[0m YARR! @default\x1b[0m"
++        == "[ ] 1  \x1b[0m \x1b[37m(no due date)\x1b[0m YARR! @default\x1b[0m"
+     )
+ 
+ 
