@@ -65,6 +65,7 @@ with lib;
         extraConfig = ''
           date_format = "%d.%m.%Y"
           time_format = "%H:%M"
+          default_command = "list --sort deadline"
         ''
         + lib.optionalString (cfg.defaultList != "") ''
           default_list = "${cfg.defaultList}"
