@@ -25,8 +25,9 @@ hidden and short-lived. It has to be writable, because an agent that saves its
 configuration atomically writes a lock and a temporary file beside the configuration
 file, and a read-only home fails that save. With --no-home the box binds nothing
 from it. Read-only: /nix, /usr, /etc, /lib and /lib64 (where NixOS puts the ELF
-loader for foreign binaries), the system profile and, with network,
-/run/systemd/resolve (the target of /etc/resolv.conf).
+loader for foreign binaries), the system profile, the munge socket of slurm
+(/run/munge, skipped with --no-slurm) and, with network, /run/systemd/resolve (the
+target of /etc/resolv.conf).
 
 /tmp and $HOME are fresh directories under /tmp/box on the host, and the box deletes
 them when it exits. With --tmpfs, they stay in memory instead. The network is shared,
@@ -100,6 +101,10 @@ SYSTEM_RO_BINDS = ("/usr", "/etc", "/lib", "/lib64", "/nix", "/run/current-syste
 # /etc/resolv.conf is a symlink into /run/systemd/resolve with systemd-resolved
 # (stub-resolv.conf: nameserver 127.0.0.53, reachable through the shared network).
 NET_RO_BINDS = ("/run/systemd/resolve",)
+# The slurm client authenticates with munge, whose socket lives in /run/munge. The box
+# mounts it read-only when the host has one, so srun and squeue reach the controller.
+# --no-slurm keeps it out.
+MUNGE_RO_BIND = "/run/munge"
 # --desktop: what a Wayland client needs besides its socket, mounted when it exists.
 # The NixOS graphics drivers, and the parts of /sys through which Mesa finds the GPU
 # (without them it falls back to software rendering).
@@ -234,6 +239,7 @@ FLAGS: tuple[Flag, ...] = (
     ),
     Flag("no-home", "empty home directory: no state, no scratchpad"),
     Flag("no-net", "no network in the box"),
+    Flag("no-slurm", "do not mount the munge socket of slurm (/run/munge)"),
     Flag("ssh", "give the box its own ~/.ssh, kept on the host as ~/.ssh/box"),
     Flag("tmpfs", "keep /tmp and $HOME in memory, not on disk under /tmp/box"),
     Flag(
@@ -328,6 +334,7 @@ class Options:
     ro: tuple[str, ...] = ()
     pass_env: tuple[str, ...] = ()
     network: str = "host"
+    no_slurm: bool = False  # --no-slurm: no munge socket of slurm in the box
     no_home: bool = False
     ssh: bool = False  # --ssh: the box keeps its own ~/.ssh on the host
     tmpfs: bool = False
@@ -607,6 +614,9 @@ def plan(
     if box.network == "host":
         argv.append("--share-net")
     ro_binds = SYSTEM_RO_BINDS + (NET_RO_BINDS if box.network == "host" else ())
+    if not options.no_slurm:
+        # the munge socket of slurm, when the host runs one
+        ro_binds += (MUNGE_RO_BIND,)
     for path in ro_binds:
         if exists(path):
             argv += ["--ro-bind", path, path]
@@ -753,6 +763,7 @@ def options_from(namespace: argparse.Namespace) -> Options:
         ro=tuple(namespace.ro or ()),
         pass_env=tuple(namespace.env or ()),
         network="none" if namespace.no_net else "host",
+        no_slurm=bool(namespace.no_slurm),
         no_home=bool(namespace.no_home),
         ssh=bool(namespace.ssh),
         tmpfs=bool(namespace.tmpfs),
