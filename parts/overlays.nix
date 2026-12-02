@@ -34,12 +34,17 @@
         ];
       });
 
-      todoman = prev.todoman.overrideAttrs {
+      todoman = prev.todoman.overrideAttrs (old: {
+        # `todo list --sort deadline`: overdue, today, upcoming, undated;
+        # each by priority then due (same grouping as the waybar todo tooltip).
+        patches = (old.patches or [ ]) ++ [
+          ./patches/todoman-sort-deadline.patch
+        ];
         sphinxBuilders = "singlehtml man";
         preInstallSphinx = ''
           rm -rf .sphinx/man/man/_static/
         '';
-      };
+      });
 
       # See the assertions in nixos/hyprland.nix for why this is safe only
       # as long as Flatpak/Linyaps are never installed on this system.

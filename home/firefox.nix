@@ -47,6 +47,7 @@ with lib;
             "addon@darkreader.org" = "darkreader";
             "uBlock0@raymondhill.net" = "ublock-origin";
             "{d7742d87-e61d-4b78-b8a1-b469842139fa}" = "vimium-ff";
+            "{73a6fe31-595d-460b-a920-fcc0f8843232}" = "noscript";
           }
         # Not installed automatically, but allowed to be installed manually
         // withMode "allowed" {

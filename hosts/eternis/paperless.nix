@@ -56,6 +56,7 @@ with lib;
               ".DS_STORE/*"
               "desktop.ini"
             ];
+            PAPERLESS_CONSUMER_DELETE_DUPLICATES = true;
             PAPERLESS_OCR_LANGUAGE = "deu+eng";
             PAPERLESS_OCR_USER_ARGS = {
               optimize = 1;

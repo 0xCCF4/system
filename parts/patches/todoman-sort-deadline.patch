@@ -1,0 +1,51 @@
+--- a/todoman/cli.py
++++ b/todoman/cli.py
+@@ -182,7 +182,7 @@
+     for field in fields:
+         field = field.removeprefix("-")
+ 
+-        if field not in Todo.ALL_SUPPORTED_FIELDS and field != "id":
++        if field not in Todo.ALL_SUPPORTED_FIELDS and field not in ("id", "deadline"):
+             raise click.BadParameter(f"Unknown field '{field}'")
+ 
+     return fields
+@@ -687,6 +687,8 @@
+     help=(
+         "Sort tasks using fields like : "
+         '"start", "due", "priority", "created_at", "percent_complete" etc.'
++        ", or \"deadline\" (overdue, today, upcoming, no due date; then by\n"
++        "priority and due date)."
+         "\nFor all fields please refer to: "
+         "<https://todoman.readthedocs.io/en/stable/usage.html> "
+     ),
+--- a/todoman/model.py
++++ b/todoman/model.py
+@@ -833,7 +833,27 @@
+         if sort:
+             order_items = []
+             for s in sort:
+-                if s.startswith("-"):
++                if s.removeprefix("-") == "deadline":
++                    # Pseudo-field: group into overdue, due today, upcoming,
++                    # no due date; within each group by priority (unset
++                    # last), then earliest due date.
++                    now = datetime.now()
++                    tomorrow = (now + timedelta(days=1)).replace(
++                        hour=0, minute=0, second=0, microsecond=0
++                    )
++                    item = (
++                        " CASE WHEN due IS NULL THEN 3"
++                        f" WHEN due < {now.timestamp()} THEN 0"
++                        f" WHEN due < {tomorrow.timestamp()} THEN 1"
++                        " ELSE 2 END ASC,"
++                        " (priority IS NULL OR priority = 0) ASC,"
++                        " priority ASC,"
++                        " due ASC"
++                    )
++                    if s.startswith("-"):
++                        item = item.replace(" ASC", " DESC")
++                    order_items.append(item)
++                elif s.startswith("-"):
+                     order_items.append(f" {s[1:]} ASC")
+                 else:
+                     order_items.append(f" {s} DESC")

@@ -280,7 +280,7 @@ in
         ${getExe config.programs.todoman.package} --porcelain list ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.todoLists} | ${getExe pkgs.jq} -c '
           def priority_marker:
             if .priority == 0 then
-              ""
+              "<span alpha=\"1\"></span> "
             elif .priority <= 4 then
               "<span foreground=\"#${config.lib.stylix.colors.base08-hex}\"></span> "
             elif .priority == 5 then
@@ -292,21 +292,31 @@ in
             "\(.due | localtime | strftime("%a %H:%M"))  \(priority_marker)\(.summary)";
           def fmt_line_overdue:
             "<span foreground=\"#${config.lib.stylix.colors.base08-hex}\">\(.due | localtime | strftime("%a %H:%M"))</span>  \(priority_marker)\(.summary)";
+          # Undated todos: blank date column so summaries line up with the rest.
+          def blank_date: " " * (now | localtime | strftime("%a %H:%M") | length);
+          def fmt_line_undated:
+            "\(blank_date)  \(priority_marker)\(.summary)";
           def plain_line:
-            "\(.due | localtime | strftime("%a %H:%M"))  \(if .priority == 0 then "" else "X " end)\(.summary)";
-          [.[] | select(.due != null and (.start == null or .start <= now))]
-          | sort_by([.due, (if .priority == 0 then 999 else .priority end)]) as $due
-          | ($due | map(select(.due < now)) | sort_by([(if .priority == 0 then 999 else .priority end), .due])) as $overdueItems
-          | ($due | map(select(.due >= now))) as $upcomingItems
-          | ($due | map(plain_line | length) | (if length > 0 then max else 0 end)) as $maxlen
+            "\(if .due == null then blank_date else (.due | localtime | strftime("%a %H:%M")) end)  X \(.summary)";
+          def prio_key: if .priority == 0 then 999 else .priority end;
+          def by_prio: sort_by([prio_key, .due]);
+          def due_day: .due | localtime | strftime("%Y-%m-%d");
+          (now | localtime | strftime("%Y-%m-%d")) as $today
+          | [.[] | select(.start == null or .start <= now)] as $startable
+          | ($startable | map(select(.due != null))) as $due
+          | ($startable | map(select(.due == null)) | sort_by([prio_key, .summary])) as $undatedItems
+          | ($due | map(select(.due < now)) | by_prio) as $overdueItems
+          | ($due | map(select(.due >= now and due_day == $today)) | by_prio) as $todayItems
+          | ($due | map(select(.due >= now and due_day != $today)) | by_prio) as $upcomingItems
+          | ($startable | map(plain_line | length) | (if length > 0 then max else 0 end)) as $maxlen
           | ($overdueItems | length) as $overdue
-          | ($upcomingItems | map(select((.due | localtime | strftime("%Y-%m-%d")) == (now | localtime | strftime("%Y-%m-%d")))) | length) as $dueToday
+          | ($todayItems | length) as $dueToday
           | {
               text: (
-                if ($due | length) == 0 then
+                if ($startable | length) == 0 then
                   ""
                 else
-                  "TODO \($due | length)"
+                  "TODO \($startable | length)"
                 end
               ),
               class: (
@@ -315,14 +325,16 @@ in
                 else [] end
               ),
               tooltip: (
-                if ($due | length) == 0 then
-                  "Nothing due"
+                if ($startable | length) == 0 then
+                  "Nothing to do"
                 else
-                  (
-                    ($overdueItems | map(fmt_line_overdue))
-                    + (if ($overdueItems | length) > 0 and ($upcomingItems | length) > 0 then [("─" * $maxlen)] else [] end)
-                    + ($upcomingItems | map(fmt_line))
-                  ) | join("\n")
+                  [ ($overdueItems | map(fmt_line_overdue)),
+                    ($todayItems | map(fmt_line)),
+                    ($upcomingItems | map(fmt_line)),
+                    ($undatedItems | map(fmt_line_undated))
+                  ]
+                  | map(select(length > 0) | join("\n"))
+                  | join("\n" + ("─" * $maxlen) + "\n")
                 end
               )
             }
