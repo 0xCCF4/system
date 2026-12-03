@@ -29,6 +29,10 @@ loader for foreign binaries), the system profile, the munge socket of slurm
 (/run/munge, skipped with --no-slurm) and, with network, /run/systemd/resolve (the
 target of /etc/resolv.conf).
 
+/dev is the minimal one of bubblewrap (null, zero, random, tty, pts, ...). --dev-bind PATH
+binds a device of the host into it as it is, e.g. `--dev-bind /dev/kvm` for a VM in the
+box. Its permissions on the host still apply.
+
 /tmp and $HOME are fresh directories under /tmp/box on the host, and the box deletes
 them when it exits. With --tmpfs, they stay in memory instead. The network is shared,
 unless --no-net.
@@ -232,6 +236,12 @@ FLAGS: tuple[Flag, ...] = (
     ),
     Flag("ro", "make PATH readable in the box (repeatable)", value="PATH", complete="path"),
     Flag(
+        "dev-bind",
+        "bind the device PATH into the box, e.g. /dev/kvm (repeatable)",
+        value="PATH",
+        complete="path",
+    ),
+    Flag(
         "env",
         "pass the host variable VAR into the box (repeatable)",
         value="VAR",
@@ -332,6 +342,7 @@ class Options:
 
     rw: tuple[str, ...] = ()
     ro: tuple[str, ...] = ()
+    dev_bind: tuple[str, ...] = ()  # --dev-bind: devices of the host
     pass_env: tuple[str, ...] = ()
     network: str = "host"
     no_slurm: bool = False  # --no-slurm: no munge socket of slurm in the box
@@ -412,7 +423,7 @@ def check_workspace(box: Box) -> None:
 
 
 def check_paths(options: Options, cwd: str, exists: Callable[[str], bool] = os.path.exists) -> None:
-    for path in (*options.rw, *options.ro):
+    for path in (*options.rw, *options.ro, *options.dev_bind):
         if not exists(absolute(path, cwd)):
             raise BoxError(f"no such path: {path}")
 
@@ -644,6 +655,10 @@ def plan(
         for path in DESKTOP_DEV_BINDS:
             if exists(path):
                 argv += ["--dev-bind", path, path]
+    for path in options.dev_bind:
+        # after --dev /dev, which would hide it otherwise
+        device = absolute(path, box.cwd)
+        argv += ["--dev-bind", device, device]
     if box.temp:
         # /tmp is a host directory, removed when the box exits
         argv += ["--bind", box.temp, "/tmp"]
@@ -761,6 +776,7 @@ def options_from(namespace: argparse.Namespace) -> Options:
     return Options(
         rw=tuple(namespace.rw or ()),
         ro=tuple(namespace.ro or ()),
+        dev_bind=tuple(namespace.dev_bind or ()),
         pass_env=tuple(namespace.env or ()),
         network="none" if namespace.no_net else "host",
         no_slurm=bool(namespace.no_slurm),
