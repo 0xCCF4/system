@@ -24,7 +24,7 @@ with lib;
           luxDomain = mineSelf.nixosConfigurations.lux.config.mine.info.domain;
         in
         {
-          disable_custom_urls = true;
+          disable_custom_urls = false; # allow picking any homeserver at login; lux stays the default
           disable_guests = true;
         }
         // optionalAttrs (luxDomain != null) {
