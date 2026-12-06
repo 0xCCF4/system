@@ -37,6 +37,13 @@ box. Its permissions on the host still apply.
 them when it exits. With --tmpfs, they stay in memory instead. The network is shared,
 unless --no-net.
 
+With --tmp, the workspace is a fresh empty directory (like mktemp) instead of the
+current directory. The box deletes it when it exits, so a temporary session leaves
+nothing behind but the state of the agents. Relative --rw, --ro and --dev-bind paths
+still resolve against the directory that box was started in, which stays out of the
+box. The scratchpad is the one of that directory as well: the box creates no state for
+the temporary path.
+
 With --ssh the box has an ssh directory of its own: ~/.ssh in the box is
 ~/.ssh/box on the host, read-write and persistent. Keys that an agent makes there
 outlive the box, and the keys and the agent of the host stay out. The box also gets
@@ -223,6 +230,10 @@ FLAGS: tuple[Flag, ...] = (
     ),
     Flag("local", "run the agents from PATH, not the ones of this package"),
     Flag(
+        "tmp",
+        "workspace: a fresh temporary directory (like mktemp), deleted when the box exits",
+    ),
+    Flag(
         "cmd",
         "run CMD instead of the program of the agent; state and arguments stay",
         value="CMD",
@@ -348,6 +359,7 @@ class Options:
     no_slurm: bool = False  # --no-slurm: no munge socket of slurm in the box
     no_home: bool = False
     ssh: bool = False  # --ssh: the box keeps its own ~/.ssh on the host
+    tmp: bool = False  # --tmp: the workspace is a fresh temporary directory
     tmpfs: bool = False
     desktop: bool = False  # --desktop: the Wayland socket and the GPU
     print_only: bool = False
@@ -363,7 +375,8 @@ class Box:
 
     home: str
     user: str
-    cwd: str
+    cwd: str  # the workspace: the current directory, or the temporary one of --tmp
+    origin: str  # the directory box was started in: relative paths and the scratchpad
     project: str
     state: str | None
     scratchpad: str | None
@@ -373,12 +386,16 @@ class Box:
 
 
 def encode_project(cwd: str) -> str:
-    """The project directory as the one path component that names its scratchpad."""
-    return cwd.removeprefix("/").replace("/", "-").replace(":", "-")
+    """The project directory as the one path component that names its scratchpad.
+
+    "/" has no path component, so it would name the state directory itself. It becomes
+    "root" instead, so that a box started from / keeps a scratchpad of its own.
+    """
+    return cwd.removeprefix("/").replace("/", "-").replace(":", "-") or "root"
 
 
 def absolute(path: str, cwd: str) -> str:
-    """A path as an absolute path, relative ones resolved against the workspace."""
+    """A path as an absolute path, relative ones resolved against the directory `cwd`."""
     return path if path.startswith("/") else f"{cwd}/{path}"
 
 
@@ -404,6 +421,7 @@ def resolve(options: Options, environ: Mapping[str, str], cwd: str | None = None
         home=home,
         user=user,
         cwd=cwd,
+        origin=cwd,
         project=project,
         state=state,
         scratchpad=scratchpad,
@@ -483,6 +501,14 @@ def command_for(
         if note:
             command += [agent.note_flag, note]
     return command + list(options.command)
+
+
+def temporary_workspace(root: str | None = None) -> str:
+    """--tmp: a fresh empty directory as the workspace. The box deletes it when it exits.
+
+    mktemp semantics: the caller owns the directory from here on, and removes it.
+    """
+    return tempfile.mkdtemp(prefix="box-", dir=root)
 
 
 def prepare(agent: Agent, options: Options, box: Box) -> str | None:
@@ -657,7 +683,7 @@ def plan(
                 argv += ["--dev-bind", path, path]
     for path in options.dev_bind:
         # after --dev /dev, which would hide it otherwise
-        device = absolute(path, box.cwd)
+        device = absolute(path, box.origin)
         argv += ["--dev-bind", device, device]
     if box.temp:
         # /tmp is a host directory, removed when the box exits
@@ -667,8 +693,8 @@ def plan(
     else:
         # --tmpfs: /tmp and $HOME stay in memory and never reach the host
         argv += ["--tmpfs", "/tmp", "--tmpfs", box.home]
-    writable = [absolute(path, box.cwd) for path in options.rw]
-    readable = [absolute(path, box.cwd) for path in options.ro]
+    writable = [absolute(path, box.origin) for path in options.rw]
+    readable = [absolute(path, box.origin) for path in options.ro]
     if not options.no_home:
         writable += list(agent_paths(agent, box.home))
     for path in writable:
@@ -782,6 +808,7 @@ def options_from(namespace: argparse.Namespace) -> Options:
         no_slurm=bool(namespace.no_slurm),
         no_home=bool(namespace.no_home),
         ssh=bool(namespace.ssh),
+        tmp=bool(namespace.tmp),
         tmpfs=bool(namespace.tmpfs),
         desktop=bool(namespace.desktop),
         print_only=bool(namespace.print),
@@ -817,36 +844,42 @@ def main(
     name = prog or os.path.basename(sys.argv[0])
     if notes_dir is None:
         notes_dir = str(Path(__file__).resolve().parent.parent / "share/box/notes")
-    try:
-        namespace = build_parser(name).parse_args(argv)
-        options = options_from(namespace)
-        if options.ssh and options.no_home:
-            raise BoxError("--ssh needs the home directory, so it refuses --no-home.")
-        if options.desktop and not exists(wayland(host_env).socket):
-            raise BoxError(f"--desktop: no Wayland socket at {wayland(host_env).socket}.")
-        agent = combined(options.agents)
-        box = resolve(options, host_env, cwd)
-        check_workspace(box)
-        check_paths(options, box.cwd, exists)
-        temp = prepare(agent, options, box)
-        box = dataclasses.replace(box, temp=temp)
-        command = command_for(agent, options, notes_dir, bundled)
-        box_argv = plan(agent, options, box, shell, host_env, exists, bundled)
-    except BoxError as error:
-        print(f"{name}: {error}", file=err)
-        return 1
+    created: list[str] = []
 
     def cleanup() -> None:
-        if temp:
-            shutil.rmtree(temp, ignore_errors=True)
+        """Remove the host directories of this run: the workspace of --tmp, /tmp, $HOME."""
+        for path in reversed(created):
+            shutil.rmtree(path, ignore_errors=True)
 
-    if options.print_only:
-        try:
-            print(shlex.join([bwrap, *box_argv, *command]), file=out)
-        finally:
-            cleanup()
-        return 0
     try:
+        try:
+            namespace = build_parser(name).parse_args(argv)
+            options = options_from(namespace)
+            if options.ssh and options.no_home:
+                raise BoxError("--ssh needs the home directory, so it refuses --no-home.")
+            if options.desktop and not exists(wayland(host_env).socket):
+                raise BoxError(f"--desktop: no Wayland socket at {wayland(host_env).socket}.")
+            agent = combined(options.agents)
+            box = resolve(options, host_env, cwd)
+            if options.tmp:
+                # the workspace is a fresh directory, and the current one stays out
+                workspace = temporary_workspace()
+                created.append(workspace)
+                box = dataclasses.replace(box, cwd=workspace)
+            check_workspace(box)
+            check_paths(options, box.origin, exists)
+            temp = prepare(agent, options, box)
+            if temp:
+                created.append(temp)
+            box = dataclasses.replace(box, temp=temp)
+            command = command_for(agent, options, notes_dir, bundled)
+            box_argv = plan(agent, options, box, shell, host_env, exists, bundled)
+        except BoxError as error:
+            print(f"{name}: {error}", file=err)
+            return 1
+        if options.print_only:
+            print(shlex.join([bwrap, *box_argv, *command]), file=out)
+            return 0
         return run([bwrap, *box_argv, *command])
     except KeyboardInterrupt:
         return 130

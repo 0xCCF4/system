@@ -44,7 +44,11 @@ with builtins;
           wraps = "ssh";
           body = ''
             set -l hostargs (string match -rv '^-' -- $argv)
-            if isatty stdin; and test (count $hostargs) -eq 1
+            # not for the initrd unlock (nixos/luks_ssh_unlock.nix): its login shell is
+            # systemd-tty-ask-password-agent, which takes no `-c <command>`
+            if string match -q 'unlock-*' -- $hostargs[1]
+              command ssh $argv
+            else if isatty stdin; and test (count $hostargs) -eq 1
               command ssh -t $argv 'if command -v fish >/dev/null 2>&1; then exec fish -l; else exec "$SHELL" -l; fi'
             else
               command ssh $argv

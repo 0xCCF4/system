@@ -9,13 +9,14 @@ with lib;
   config = {
     noxa.sshHostKeys.generate = true;
 
+    # master identity: `age-keygen -pq`, passphrase-protected
     noxa.secrets.options.masterIdentities = [
       {
-        #identity = "/home/mx/master-agenix.age";
         identity = "/home/mx/Documents/nixos-new/external/private/secrets/master.age";
-        pubkey = "age139u6cdr527jm5x4e3fffqpd76gewwydlz2ekgr78n6yffeh3ce3q0mk2ma";
+        pubkey = removeSuffix "\n" (builtins.readFile ../external/private/secrets/master.pub);
       }
     ];
+
     noxa.secrets.secretsPath = mkIf (config.noxa.secrets.enable) (
       let
         path = ./../external/private/secrets;

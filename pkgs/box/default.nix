@@ -4,6 +4,7 @@
 #   box --claude         claude
 #   box --pi --claude    pi, with claude in the box too (state mounted, binary on PATH)
 #   box --claude --pi    claude, with pi in the box too
+#   box --tmp            pi, in a fresh temporary directory that box deletes on exit
 #
 # The agents are the pi-coding-agent and claude-code of this package (--local: from
 # PATH). box.py holds the plan. completions.py generates the shell completions from
@@ -31,7 +32,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "box";
-  version = "0.11.0";
+  version = "0.12.0";
 
   src = lib.cleanSource ./.;
 

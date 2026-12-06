@@ -130,6 +130,8 @@ with lib;
             globalConfig = ''
               email security@${domain}
               acme_ca https://acme-v02.api.letsencrypt.org/directory
+              # P-384 certificate keys instead of P-256 (until ML-DSA certificates exist)
+              key_type p384
             '';
           };
 

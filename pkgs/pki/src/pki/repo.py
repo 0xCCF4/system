@@ -47,10 +47,6 @@ def ca_cert() -> Path:
     return pki_dir() / "root-ca.pem"
 
 
-def ocsp_responder_cert() -> Path:
-    return pki_dir() / "ocsp-responder-cert.pem"
-
-
 def ca_config() -> Path:
     return pki_dir() / "ca-config.json"
 
@@ -83,15 +79,3 @@ def issued_cert(name: str) -> Path:
     # duplicates their content, so they live in the same place.
     return external_private_pki() / "issued" / f"{name}.pem"
 
-
-def agenix_secret_path(*, host: str, module: str, ident: str) -> Path:
-    """Where a `noxa.secrets.def` entry's master-encrypted raw secret
-    lives -- matches `hostSecretRekeyFile` in noxa's own secrets module
-    (`<secretsPath>/host/<host>/<module>/<ident>.age`). This is the file
-    `agenix rekey` reads to produce the actual per-host-recipient copy
-    NixOS decrypts at boot (under `external/private/secrets/rekeyed/`) --
-    writing directly here (age-encrypted to the master identity, same as
-    any other secret in this repo) skips the manual `agenix edit` paste
-    step; `agenix rekey` still needs to run afterward to make it usable.
-    """
-    return root() / "external" / "private" / "secrets" / "host" / host / module / f"{ident}.age"

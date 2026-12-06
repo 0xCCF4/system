@@ -1,9 +1,12 @@
 { lib
 , python3Packages
-, cfssl
+, openssl
 , age
 , nix
 }:
+
+# openssl >= 3.5 for ML-DSA
+assert lib.versionAtLeast openssl.version "3.5";
 
 python3Packages.buildPythonApplication {
   pname = "pki";
@@ -13,13 +16,14 @@ python3Packages.buildPythonApplication {
   build-system = [ python3Packages.hatchling ];
   src = lib.cleanSource ./.;
 
-  nativeCheckInputs = [ python3Packages.pytestCheckHook ];
+  # openssl too: tests/test_openssl_integration.py runs the real binary
+  nativeCheckInputs = [ python3Packages.pytestCheckHook openssl.bin ];
 
   makeWrapperArgs = [
     "--prefix"
     "PATH"
     ":"
-    (lib.makeBinPath [ cfssl age nix ])
+    (lib.makeBinPath [ openssl.bin age nix ])
   ];
 
   meta.mainProgram = "pki";

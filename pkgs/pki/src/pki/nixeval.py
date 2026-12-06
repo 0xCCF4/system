@@ -3,7 +3,7 @@ instead of duplicating them as hardcoded Python defaults that could
 silently drift out of sync.
 
 Run from the repo root (same assumption as repo.py). Integration-shaped
-like cfssl.py/sftp.py/age.py: no unit tests invoke the real `nix` binary;
+like age.py: no unit tests invoke the real `nix` binary;
 exercised as part of manual verification instead.
 """
 
@@ -38,8 +38,8 @@ def eval_json(attr: str, *, host: str = "lux") -> object:
 def domain(*, host: str = "lux") -> str:
     """This repo's `mine.info.domain` -- private (set in external/private,
     not this public repo), so it can't be hardcoded here either. Used to
-    embed the real AIA (crl_url/ocsp_url/issuer_urls) into every cert
-    this tool signs -- see cli.py's `_config_with_pki_urls`.
+    embed the CRL and issuer URLs into every cert this tool signs -- see
+    extensions.py's `leaf_config`.
     """
     value = eval_json("mine.info.domain", host=host)
     if not value:

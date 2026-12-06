@@ -44,3 +44,9 @@ noreply@github.com
 # not an email: a version tag in a module path
 powerdns@v1.0.2
 default-theme@mozilla.org
+
+# OpenSSH algorithm names (sntrup761x25519-sha512@openssh.com, ...), not email addresses
+@openssh.com
+
+# RFC section numbers that look like IPv4 addresses
+4.1.2.5

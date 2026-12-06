@@ -95,23 +95,45 @@ with lib;
         name = "auto-update";
         runtimeInputs = [
           pkgs.nix
-          pkgs.nixos-rebuild
           pkgs.coreutils
+          pkgs.util-linux
           pkgs.systemd
           pkgs.bash
         ];
+        # Safe against concurrent manual deploys (nixos-rebuild doesn't take lockFile):
+        # - build first, activate only if nobody is switching and the system is unchanged,
+        # - roll back only what this run activated, and only while it is still active,
+        # - promote the exact store path that passed the health check (no second build).
         text = ''
           HOSTNAME=${escapeShellArg config.networking.hostName}
-          OLDSYSTEM="$(readlink -f /run/current-system)"
+          # switch-to-configuration holds this lock while it activates ("Could not acquire lock")
+          SWITCH_LOCK=/run/nixos/switch-to-configuration.lock
 
-          WORKDIR="$(mktemp -d -t auto-update.XXXXXXXXXX)"
+          current() { readlink -f /run/current-system; }
+          switch_in_progress() {
+            [ -e "$SWITCH_LOCK" ] && ! flock -n "$SWITCH_LOCK" true
+          }
+
+          if switch_in_progress; then
+            echo "[auto-update] another activation is in progress (manual deploy?) - skipping this run"
+            exit 0
+          fi
+
+          OLDSYSTEM="$(current)"
+          NEWSYSTEM=""
+          ACTIVATED=0
           COMMITTED=0
+          WORKDIR="$(mktemp -d -t auto-update.XXXXXXXXXX)"
 
           finish() {
             local status=$?
-            if [ "$COMMITTED" -ne 1 ]; then
-              echo "[auto-update] no committed update on exit - ensuring old system is active: $OLDSYSTEM" >&2
-              "$OLDSYSTEM/bin/switch-to-configuration" test || echo "[auto-update] rollback activation FAILED" >&2
+            if [ "$ACTIVATED" -eq 1 ] && [ "$COMMITTED" -ne 1 ]; then
+              if [ "$(current)" = "$NEWSYSTEM" ]; then
+                echo "[auto-update] update not committed - restoring old system: $OLDSYSTEM" >&2
+                "$OLDSYSTEM/bin/switch-to-configuration" test || echo "[auto-update] rollback activation FAILED" >&2
+              else
+                echo "[auto-update] system changed by someone else ($(current)) - not rolling back" >&2
+              fi
             fi
             rm -rf "$WORKDIR"
             exit "$status"
@@ -132,9 +154,28 @@ with lib;
           fi
           nix flake update --flake "$WORKDIR/flake" "''${UPDATE_INPUTS[@]}"
 
-          echo "[auto-update] running: nixos-rebuild test"
-          if ! nixos-rebuild test ${buildFlags} --flake "$WORKDIR/flake#$HOSTNAME"; then
-            echo "[auto-update] nixos-rebuild test FAILED - nothing was activated" >&2
+          echo "[auto-update] building the new system"
+          if ! NEWSYSTEM="$(nix build ${buildFlags} --no-link --print-out-paths \
+              "$WORKDIR/flake#nixosConfigurations.\"$HOSTNAME\".config.system.build.toplevel")"; then
+            echo "[auto-update] build FAILED - nothing was activated" >&2
+            exit 1
+          fi
+          echo "[auto-update] new system: $NEWSYSTEM"
+
+          if [ "$NEWSYSTEM" = "$OLDSYSTEM" ]; then
+            echo "[auto-update] no changes - nothing to do"
+            COMMITTED=1
+            exit 0
+          fi
+          if switch_in_progress || [ "$(current)" != "$OLDSYSTEM" ]; then
+            echo "[auto-update] system was changed during the build (manual deploy?) - not activating" >&2
+            exit 0
+          fi
+
+          echo "[auto-update] activating (test)"
+          ACTIVATED=1
+          if ! "$NEWSYSTEM/bin/switch-to-configuration" test; then
+            echo "[auto-update] activation FAILED - old system will be restored on exit" >&2
             exit 1
           fi
 
@@ -158,8 +199,15 @@ with lib;
             exit 1
           fi
 
+          if [ "$(current)" != "$NEWSYSTEM" ]; then
+            echo "[auto-update] system was changed during the health check - not promoting" >&2
+            ACTIVATED=0
+            exit 0
+          fi
+
           echo "[auto-update] health check passed - promoting new generation"
-          nixos-rebuild switch ${buildFlags} --flake "$WORKDIR/flake#$HOSTNAME"
+          nix-env --profile /nix/var/nix/profiles/system --set "$NEWSYSTEM"
+          "$NEWSYSTEM/bin/switch-to-configuration" switch
           COMMITTED=1
           echo "[auto-update] done"
         '';

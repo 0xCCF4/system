@@ -1,0 +1,52 @@
+import pytest
+
+from pki import extensions
+
+
+def test_root_config_is_a_ca_that_only_signs_certs_and_crls():
+    config = extensions.root_config()
+    assert f"[{extensions.ROOT_SECTION}]" in config
+    assert "basicConstraints = critical,CA:true" in config
+    assert "keyUsage = critical,keyCertSign,cRLSign" in config
+
+
+def test_leaf_config():
+    config = extensions.leaf_config(
+        prof={"key_usage": ["digitalSignature"], "ext_key_usage": ["serverAuth"]},
+        sans=["fritz.box", "192.168.178.1", "fd00::1"],
+        domain="example.com",
+        key_algo="p384",
+    )
+    assert "basicConstraints = critical,CA:false" in config
+    assert "keyUsage = critical,digitalSignature\n" in config
+    assert "extendedKeyUsage = serverAuth" in config
+    assert "subjectAltName = DNS:fritz.box,IP:192.168.178.1,IP:fd00::1" in config
+    assert "authorityKeyIdentifier = keyid:always" in config
+    assert "OCSP" not in config
+
+
+@pytest.mark.parametrize("bad", ["a,b", "a\nb", "a b", "x=y", "a/b", ""])
+def test_san_entry_rejects_config_syntax(bad):
+    with pytest.raises(ValueError):
+        extensions.san_entry(bad)
+
+
+def test_leaf_config_rejects_bad_domain():
+    with pytest.raises(ValueError):
+        extensions.leaf_config(prof={}, sans=[], domain="example.com\nfoo = bar", key_algo="p384")
+
+
+def test_leaf_sans_puts_a_hostname_cn_first_and_dedupes():
+    assert extensions.leaf_sans("a.example", ["b.example", "a.example"]) == ["a.example", "b.example"]
+
+
+def test_leaf_sans_skips_a_cn_that_is_not_a_hostname():
+    assert extensions.leaf_sans("My Device", ["b.example"]) == ["b.example"]
+
+
+def test_profile_lookup():
+    config = {"root": {"days": 10}, "profiles": {"server": {"days": 1}}}
+    assert extensions.root_days(config) == 10
+    assert extensions.profile(config, "server") == {"days": 1}
+    with pytest.raises(ValueError):
+        extensions.profile(config, "client")

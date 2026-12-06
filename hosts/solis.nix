@@ -124,6 +124,7 @@ with lib;
 
       # Remote unlock luks via ssh+tor
       mine.boot.remoteUnlock = true;
+      mine.boot.remoteUnlockClient = true; # ssh unlock-<host> via Tor
       boot.initrd.network.ssh.port = 4444;
       # ethMonRight is a usb nic in the monitor behind the usb-c dock
       boot.initrd.availableKernelModules = [ "r8152" ];

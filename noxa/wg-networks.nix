@@ -25,8 +25,9 @@
       eternis.backend = "wg-quick";
       eternis.keepAlive = 30;
 
-      aeris.deviceAddresses = "10.1.1.4/32"; # jump host into home network
-      aeris.keepAlive = 30;
+      # aeris disabled for now (hosts/aeris.nix.txt, not a .nix file so ez-configs skips it)
+      # aeris.deviceAddresses = "10.1.1.4/32"; # jump host into home network
+      # aeris.keepAlive = 30;
     };
   };
   ##

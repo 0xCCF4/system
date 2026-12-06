@@ -39,6 +39,8 @@ with lib;
   # Agenix rekey module configuration
   flake.agenix-rekey = inputs.agenix-rekey.configure {
     userFlake = self;
+    # age >= 1.3: rage (the default) can't read post-quantum (`age-keygen -pq`) identities
+    agePackage = p: p.age;
     nixosConfigurations = filterAttrs (name: value: name != "iso") self.nixosConfigurations;
   };
 }

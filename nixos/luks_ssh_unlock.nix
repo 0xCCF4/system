@@ -4,6 +4,7 @@
 , utils
 , pkgs
 , noxa
+, self
 , ...
 }:
 with lib;
@@ -31,10 +32,25 @@ with builtins;
       '';
     };
 
+  options.mine.boot.remoteUnlockClient =
+    with types;
+    mkOption {
+      type = bool;
+      default = false;
+      description = ''
+        Unlock the other hosts from this machine: runs a Tor client (SOCKS on 127.0.0.1:9050)
+        and gives the admins `ssh unlock-<host>` for every node with `mine.boot.remoteUnlock`,
+        through its onion service, pinned to its initrd host key. No trust on first use, no
+        manual known_hosts entries.
+      '';
+    };
+
   config =
     let
       cfg = config.mine.boot.remoteUnlock;
       admins = filterAttrs (name: _: elem name config.mine.admins) config.users.users;
+      # the initrd SSH host key
+      sshdKey = { ident = "sshd-mldsa44"; generator = "ssh-keys-mldsa44-ed25519"; };
 
       startsWith = prefix: str: substring 0 (stringLength prefix) str == prefix;
 
@@ -46,8 +62,53 @@ with builtins;
           in
           if startsWith "ssh" (head splitted) then splitted else tail splitted
         );
+      # --- client: `ssh unlock-<host>` to the initrd of the other hosts, via Tor ---------------
+      bootSecretFile = node: ident: node.config.age.secrets.${
+        noxa.lib.secrets.computeIdentifier { inherit ident; module = "mine.boot"; }
+      }.rekeyFile;
+      fileLine = file: removeSuffix "\n" (readFile file);
+
+      unlockTargets = filterAttrs
+        (name: node: name != config.networking.hostName
+          && (node.config.mine.boot.remoteUnlock or false)
+          && node.config.mine.boot.tor.enable)
+        self.nixosConfigurations;
+
+      unlockEntry = name: node:
+        let
+          ncfg = node.config;
+          onion = fileLine (noxa.lib.filesystem.withExtension (bootSecretFile node "onion-service") "name");
+          # the initrd host key (see sshdKey), without the comment
+          hostKey = concatStringsSep " " (take 2 (splitString " " (fileLine
+            (noxa.lib.filesystem.withExtension
+              (bootSecretFile node sshdKey.ident) "pub"))));
+          # onion port = initrd SSH port: this module publishes `port = <ssh port>` (see below)
+          port = ncfg.boot.initrd.network.ssh.port;
+          knownHost = if port == 22 then onion else "[${onion}]:${toString port}";
+        in
+        nameValuePair "unlock-${name}" ({
+          HostName = onion;
+          Port = port;
+          User = "root"; # shell: systemd-tty-ask-password-agent
+          RequestTTY = "yes";
+          ProxyCommand = "${getExe' pkgs.netcat-openbsd "nc"} -X 5 -x 127.0.0.1:9050 %h %p";
+          UserKnownHostsFile = toString (pkgs.writeText "known-hosts-unlock-${name}" "${knownHost} ${hostKey}\n");
+          GlobalKnownHostsFile = "/dev/null";
+          StrictHostKeyChecking = "yes";
+          CheckHostIP = "no";
+          # only the pinned key type, no fallback to another host key
+          HostKeyAlgorithms = head (splitString " " hostKey);
+        } // optionalAttrs (config.age.secrets ? "host:noxa-ssh::ssh-key-${name}") {
+          # the ML-DSA key of this host's admin grant (nixos/ssh.nix): the initrd accepts the
+          # admins' authorized keys, which are the grant keys (no static login key anymore)
+          IdentityFile = config.age.secrets."host:noxa-ssh::ssh-key-${name}".path;
+          IdentitiesOnly = true;
+        } // optionalAttrs config.ssh.postQuantum.enable {
+          KexAlgorithms = concatStringsSep "," config.ssh.postQuantum.kexAlgorithms;
+        });
     in
-    mkIf cfg {
+    mkMerge [
+    (mkIf cfg {
       assertions = [{
         assertion = config.mine.boot.remoteUnlockTorOnly ->
           (config.mine.boot.tor.enable && any
@@ -55,6 +116,21 @@ with builtins;
             config.mine.boot.tor.ports);
         message = "mine.boot.remoteUnlockTorOnly: the initrd's SSH would be unreachable, it needs a mine.boot.tor port to 127.0.0.1:${toString config.boot.initrd.network.ssh.port}.";
       }];
+    })
+
+    (mkIf config.mine.boot.remoteUnlockClient {
+      # SOCKS proxy on 127.0.0.1:9050 for the onion connections (client only, no relay)
+      services.tor = {
+        enable = mkDefault true;
+        client.enable = mkDefault true;
+      };
+
+      home-manager.users = genAttrs config.mine.admins (_: {
+        programs.ssh.settings = mapAttrs' unlockEntry unlockTargets;
+      });
+    })
+
+    (mkIf cfg {
 
       mine.boot.tor.ports = [
         {
@@ -64,9 +140,9 @@ with builtins;
 
       noxa.secrets.def = [
         {
-          ident = "sshd";
+          ident = sshdKey.ident;
           module = "mine.boot";
-          generator.script = "ssh-keys-ed25519";
+          generator.script = sshdKey.generator;
         }
       ];
 
@@ -103,7 +179,7 @@ with builtins;
             mkForce
               config.age.secrets.${
               noxa.lib.secrets.computeIdentifier {
-                ident = "sshd";
+                ident = sshdKey.ident;
                 module = "mine.boot";
               }
               }.path;
@@ -156,5 +232,6 @@ with builtins;
         #  })
         #  config.users.users);
       };
-    };
+    })
+    ];
 }

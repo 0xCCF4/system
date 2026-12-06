@@ -57,7 +57,6 @@ def test_derived_paths_are_all_under_the_resolved_root(tmp_path: Path, monkeypat
 
     resolved = tmp_path.resolve()
     assert repo.ca_cert() == resolved / "pki" / "root-ca.pem"
-    assert repo.ocsp_responder_cert() == resolved / "pki" / "ocsp-responder-cert.pem"
     assert repo.ca_config() == resolved / "pki" / "ca-config.json"
     assert repo.crl() == resolved / "pki" / "crl.pem"
     assert repo.ca_key_ciphertext() == (
@@ -68,7 +67,4 @@ def test_derived_paths_are_all_under_the_resolved_root(tmp_path: Path, monkeypat
     )
     assert repo.issued_cert("lux-matrix") == (
         resolved / "external" / "private" / "secrets" / "pki" / "issued" / "lux-matrix.pem"
-    )
-    assert repo.agenix_secret_path(host="lux", module="pki", ident="ocsp-responder-key") == (
-        resolved / "external" / "private" / "secrets" / "host" / "lux" / "pki" / "ocsp-responder-key.age"
     )

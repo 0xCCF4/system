@@ -48,6 +48,7 @@ with lib;
 
     # Luks remote unlock via ssh+tor
     mine.boot.remoteUnlock = true;
+    mine.boot.remoteUnlockClient = true; # ssh unlock-<host> via Tor
     boot.initrd.network.ssh.port = 4444;
     mine.boot.tor.enable = true;
     mine.boot.tor.ports = [

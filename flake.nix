@@ -70,7 +70,7 @@
 
     # Multi-host configuration framework
     noxa = {
-      url = "github:0xCCF4/noxa/parts";
+      url = "github:0xCCF4/noxa";
       # url = "/home/mx/Documents/noxa";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";

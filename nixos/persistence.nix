@@ -76,20 +76,22 @@ with lib;
     lib.mkIf cfg.enable {
       fileSystems."${cfg.rootDirectory}".neededForBoot = true;
 
-      system.activationScripts = lib.mkIf (cfg.sshHostKeySupply == "install") {
-        agenixInstall.deps = [ "agenixImpermanenceFix" ];
-
-        agenixImpermanenceFix = {
-          deps = [ "agenixNewGeneration" ];
-          text = ''
-            echo '[agenix] impermanence fixing' 
-            install -d -m 0755 -o 0 -g 0 "/etc/ssh"
-            install -Dm 0400 -o 0 -g 0 "${cfg.rootDirectory}/system/etc/ssh/ssh_host_ed25519_key" "/etc/ssh/ssh_host_ed25519_key"
-            install -Dm 0444 -o 0 -g 0 "${cfg.rootDirectory}/system/etc/ssh/ssh_host_ed25519_key.pub" "/etc/ssh/ssh_host_ed25519_key.pub"
-            install -Dm 0400 -o 0 -g 0 "${cfg.rootDirectory}/system/etc/ssh/ssh_host_rsa_key" "/etc/ssh/ssh_host_rsa_key"
-            install -Dm 0444 -o 0 -g 0 "${cfg.rootDirectory}/system/etc/ssh/ssh_host_rsa_key.pub" "/etc/ssh/ssh_host_rsa_key.pub"
-          '';
-        };
+      # The SSH host keys (services.openssh.hostKeys) live on the persistent filesystem and are
+      # installed to /etc/ssh on every activation; a missing one is generated there first.
+      system.activationScripts.sshHostKeys = lib.mkIf (cfg.sshHostKeySupply == "install" && config.services.openssh.enable) {
+        deps = [ "specialfs" "etc" ];
+        text = lib.concatMapStrings
+          (key:
+            let src = "${cfg.rootDirectory}/system${key.path}"; in ''
+              if ! [ -s ${lib.escapeShellArg src} ]; then
+                install -d -m 0755 -o 0 -g 0 "$(dirname ${lib.escapeShellArg src})"
+                ${pkgs.openssh}/bin/ssh-keygen -q -t ${lib.escapeShellArg key.type} -N "" -f ${lib.escapeShellArg src}
+              fi
+              [ -s ${lib.escapeShellArg "${src}.pub"} ] || ${pkgs.openssh}/bin/ssh-keygen -y -f ${lib.escapeShellArg src} > ${lib.escapeShellArg "${src}.pub"}
+              install -Dm 0400 -o 0 -g 0 ${lib.escapeShellArg src} ${lib.escapeShellArg key.path}
+              install -Dm 0444 -o 0 -g 0 ${lib.escapeShellArg "${src}.pub"} ${lib.escapeShellArg "${key.path}.pub"}
+            '')
+          config.services.openssh.hostKeys;
       };
 
       noxa.sshHostKeys.impermanencePathOverride = "${cfg.rootDirectory}/system/etc/ssh/";

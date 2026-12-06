@@ -39,14 +39,22 @@ in
           # the Host header is passed on, paperless allows each name (paperless.nix)
           virtualHosts."paperless.eternis.vlan".extraConfig = ''
             reverse_proxy ${paperless}
-            tls internal
+            tls internal {
+              protocols tls1.3
+            }
           '';
           virtualHosts."localhost".extraConfig = ''
             reverse_proxy ${paperless}
-            tls internal
+            tls internal {
+              protocols tls1.3
+            }
           '';
           globalConfig = ''
             default_sni paperless.eternis.vlan
+            # P-384 leaf keys instead of P-256: the local CA
+            # root/intermediate stay P-256, not configurable. TODO: ML-DSA once
+            # certmagic#423 lands in a Caddy release.
+            key_type p384
           '';
         };
 

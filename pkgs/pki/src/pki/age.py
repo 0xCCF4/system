@@ -1,14 +1,12 @@
 """Thin wrapper around the `age` CLI, used only for the root CA key.
 
-The root key is the one piece of key material this tool ever writes to
-disk at rest (everywhere else -- the intermediate and OCSP-responder
-keys -- goes through agenix instead, see hosts/lux/pki.nix). It's never
-written in plaintext: `root.init()` encrypts it the moment it's
-generated, and `root.sign_intermediate()` decrypts it only into memory
-(and the `cfssl` subprocess's environment, via `-ca-key env:...` --
-never a plaintext file) for the duration of a single signing call.
+The root key is the one piece of key material this tool keeps at rest.
+It's never written in plaintext: `root.init()` encrypts it the moment
+it's generated, and `root.issue()`/`root.gencrl()` decrypt it only into
+memory (and the pipe to `openssl`, see openssl.py) for the duration of a
+single signing call.
 
-Integration-shaped like cfssl.py/sftp.py: no unit tests call the real
+Integration-shaped: no unit tests call the real
 `age` binary; exercised end-to-end as part of manual verification
 instead.
 """

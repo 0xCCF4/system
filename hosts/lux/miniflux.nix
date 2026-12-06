@@ -81,9 +81,10 @@ with lib;
         hosts = [ host "lux" ];
       };
       apiTokenPath = host: "/run/secrets/miniflux-api-token-${host}";
-      # Writes each token into api_keys as `nix:<host>` (Miniflux stores keys as plain 64
-      # hex characters), and drops `nix:` keys of hosts that are gone. Keys created in the UI
-      # are not touched. The tokens reach psql on stdin, never on a command line.
+      # Writes each token into api_keys as `nix:<host>`, and drops `nix:` keys of hosts that are
+      # gone. Keys created in the UI are not touched. The tokens reach psql on stdin, never on a
+      # command line. Since Miniflux 2.3 the table holds only `token_hash` = sha256 of the token
+      # (internal/crypto: sha256.Sum256([]byte(token))), the `token` column was dropped.
       apiKeysScript = pkgs.writeShellScript "miniflux-api-keys" ''
         set -euo pipefail
         {
@@ -92,7 +93,7 @@ with lib;
             token="$(< ${apiTokenPath host})"
             [[ "$token" =~ ^[0-9a-f]{64}$ ]] || { echo "${apiTokenPath host}: not 64 hex characters" >&2; exit 1; }
             # the admin user of services.miniflux (ADMIN_USERNAME of the admin-credentials generator)
-            echo "INSERT INTO api_keys (user_id, token, description) SELECT id, '$token', 'nix:${host}' FROM users WHERE username = 'admin' ON CONFLICT (user_id, description) DO UPDATE SET token = EXCLUDED.token;"
+            echo "INSERT INTO api_keys (user_id, token_hash, description) SELECT id, sha256(convert_to('$token', 'UTF8')), 'nix:${host}' FROM users WHERE username = 'admin' ON CONFLICT (user_id, description) DO UPDATE SET token_hash = EXCLUDED.token_hash;"
           '') apiTokenHosts}
           echo "DELETE FROM api_keys WHERE description LIKE 'nix:%' AND description NOT IN (${concatMapStringsSep ", " (host: "'nix:${host}'") apiTokenHosts});"
           echo "COMMIT;"
@@ -151,22 +152,17 @@ with lib;
         printf 'ADMIN_USERNAME=admin\nADMIN_PASSWORD=%s\n' "$(${pkgs.openssl}/bin/openssl rand -hex 32)"
       '';
 
+      # Public, for feed reader apps on devices outside cloud-admin (phone). No anubis: the API
+      # clients can't solve its challenge. The cloud-admin peers still reach it through the
+      # tunnel under the same name (caddyProxy publicOnWireguard). Login: the random admin
+      # password (admin-credentials) or an API key.
       mine.services.caddyProxy.routes.feeds = {
         upstream = "[${config.containers.miniflux.localAddress6}]:${toString port}";
-        # no `public`: the route lives on cloud-admin only
-        wireguardNetworks.cloud-admin.hostname = feedsDomain;
-      };
-
-      # The public A/AAAA record needs a port-80 answer for the ACME challenge. All other
-      # requests are redirected. HTTPS cannot follow that redirect, because 443 is not
-      # bound publicly for this name.
-      containers.caddy.config = {
-        services.caddy.virtualHosts.${"http://${feedsDomain}"} = {
-          logFormat = null;
-          extraConfig = ''
-            redir https://{host}{uri} 308
-          '';
+        public = {
+          enable = true;
+          domain = feedsDomain;
         };
+        wireguardNetworks.cloud-admin.hostname = feedsDomain;
       };
 
       systemd.tmpfiles.rules = [

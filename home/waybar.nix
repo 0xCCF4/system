@@ -405,7 +405,7 @@ in
             )
 
         text = re.sub(
-            r"^<b>([^<]*)</b> (\d+)°\nFeels Like: (\d+)°\nHumidity: (\d+)%\nLocation: ([^\n]*)",
+            r"^<b>([^<]*)</b> (-?\d+)°\nFeels Like: (-?\d+)°\nHumidity: (\d+)%\nLocation: ([^\n]*)",
             colored_header,
             text,
             count=1,
@@ -416,8 +416,8 @@ in
         out = []
         i = 0
         day_header_re = re.compile(r"^<b>.*</b>$")
-        hour_re = re.compile(r"^(\d{2}) (\S+)\s+(\d+)° (.*)$")
-        daily_temp_re = re.compile(r"(\S+)(\s+)(\d+)°")
+        hour_re = re.compile(r"^(\d{2}) (\S+)\s+(-?\d+)° (.*)$")
+        daily_temp_re = re.compile(r"(\S+)(\s+)(-?\d+)°")
 
         def colored_daily_temp(m):
             icon, sep, val = m.groups()
@@ -1216,6 +1216,20 @@ in
           #battery.neutral  { background: #${base01-hex}; color: @theme_text_color; }
           #battery.warning  { background: @yellow_1; color: #${base00-hex}; }
           #battery.critical { background: @red_1;    color: #${base00-hex}; }
+
+          /* battery capacity only says something while the battery drains.
+             waybar derives the warning/critical classes from capacity alone
+             and adds the charging status as a class of its own, so these
+             equally specific rules come last: every plugged-in status keeps
+             the neutral chip, however low the capacity is. */
+          #battery.charging,
+          #battery.pending-charge,
+          #battery.not-charging,
+          #battery.plugged,
+          #battery.full {
+              background: #${base01-hex};
+              color: @theme_text_color;
+          }
 
           /* todo: default gray, yellow if something's due today, red if overdue */
           #custom-todo.warning  { background: @yellow_1; color: #${base00-hex}; }

@@ -1,11 +1,9 @@
 """Regression tests for root.py's handling of the CA key.
 
-These monkeypatch age.py/cfssl.py (unit-shaped: no real age/cfssl binary
-involved) specifically to pin down the security property this module
-exists for: the CA key's plaintext is never written to disk, not even
-transiently -- init() only ever returns ciphertext, and issue()/gencrl()
-hand cfssl the plaintext only via an environment variable
-(`-ca-key env:...`), never a file.
+These monkeypatch age.py/openssl.py (no real binaries) to pin down the
+security property this module exists for: init() only ever returns the CA
+key as ciphertext, and issue()/gencrl() hand the decrypted key to openssl as
+key material (piped by openssl.py), never as a path.
 """
 
 from __future__ import annotations
@@ -27,59 +25,61 @@ def _fake_age(monkeypatch):
     )
 
 
-def test_init_never_returns_plaintext_ca_key(monkeypatch):
-    monkeypatch.setattr(root_mod.cfssl, "initca", lambda request: ("KEY-PEM", "CSR-PEM", "CERT-PEM"))
+def test_random_serial_is_positive_and_fits_20_octets():
+    for _ in range(100):
+        serial = root_mod.random_serial()
+        assert 0 < serial < 2**159
 
-    result = root_mod.init(ca_request={"CN": "0xCCF4 CA"}, recipients=["age1exampleexampleexample"])
+
+def test_init_never_returns_plaintext_ca_key(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(root_mod.openssl, "genkey", lambda algo: captured.setdefault("algo", algo) and "KEY-PEM")
+    monkeypatch.setattr(root_mod.openssl, "make_cert", lambda **kw: captured.update(cert=kw) or "CERT-PEM")
+
+    result = root_mod.init(cn="0xCCF4 CA", key_algo="mldsa87", days=3650, recipients=["age1example"])
 
     assert not hasattr(result, "ca_key_pem")
     assert result.ca_key_ciphertext == b"AGE-CIPHERTEXT[KEY-PEM]"
     assert result.ca_cert_pem == "CERT-PEM"
+    assert captured["algo"] == "mldsa87"
+    assert captured["cert"].get("ca") is None  # self-signed
+    assert captured["cert"]["days"] == 3650
 
 
-def test_issue_never_passes_ca_key_as_a_file(monkeypatch, tmp_path: Path):
+def test_issue_passes_ca_key_as_material_not_a_path(monkeypatch, tmp_path: Path):
     captured = {}
-
-    def fake_gencert(**kwargs):
-        captured.update(kwargs)
-        return ("LEAF-KEY-PEM", "LEAF-CERT-PEM")
-
-    monkeypatch.setattr(root_mod.cfssl, "gencert", fake_gencert)
+    monkeypatch.setattr(root_mod.openssl, "genkey", lambda algo: f"LEAF-KEY[{algo}]")
+    monkeypatch.setattr(root_mod.openssl, "make_cert", lambda **kw: captured.update(kw) or "LEAF-CERT-PEM")
 
     key_pem, cert_pem = root_mod.issue(
-        request={"CN": "leaf.example"},
-        profile="server",
+        cn="leaf.example",
+        key_algo="p384",
+        days=30,
+        config="CONFIG",
         ca=tmp_path / "ca.pem",
-        ca_key_ciphertext=tmp_path / "ca-key.pem.age",
+        ca_key_ciphertext=tmp_path / "ca-key.age",
         identity=tmp_path / "identity",
-        config=tmp_path / "ca-config.json",
-        db_config=tmp_path / "db.json",
     )
 
-    assert (key_pem, cert_pem) == ("LEAF-KEY-PEM", "LEAF-CERT-PEM")
-    assert isinstance(captured["ca_key"], str) and captured["ca_key"].startswith("env:")
-    env_var_name = captured["ca_key"].removeprefix("env:")
-    assert captured["extra_env"][env_var_name] == "DECRYPTED-CA-KEY-PEM"
-    assert captured["profile"] == "server"
+    assert (key_pem, cert_pem) == ("LEAF-KEY[p384]", "LEAF-CERT-PEM")
+    assert captured["ca_key_pem"] == "DECRYPTED-CA-KEY-PEM"
+    assert captured["key_pem"] == "LEAF-KEY[p384]"
+    assert captured["config"] == "CONFIG"
 
 
-def test_gencrl_never_passes_ca_key_as_a_file(monkeypatch, tmp_path: Path):
+def test_gencrl_passes_ca_key_as_material_not_a_path(monkeypatch, tmp_path: Path):
     captured = {}
-
-    def fake_gencrl(**kwargs):
-        captured.update(kwargs)
-        return "-----BEGIN X509 CRL-----\nFAKE\n-----END X509 CRL-----\n"
-
-    monkeypatch.setattr(root_mod.cfssl, "gencrl", fake_gencrl)
+    monkeypatch.setattr(root_mod.openssl, "gencrl", lambda **kw: captured.update(kw) or "CRL-PEM")
 
     crl_pem = root_mod.gencrl(
         ca=tmp_path / "ca.pem",
-        ca_key_ciphertext=tmp_path / "ca-key.pem.age",
+        ca_key_ciphertext=tmp_path / "ca-key.age",
         identity=tmp_path / "identity",
-        db_config=tmp_path / "db.json",
+        index="INDEX",
+        crl_number=7,
+        days=365,
     )
 
-    assert crl_pem.startswith("-----BEGIN X509 CRL-----")
-    assert isinstance(captured["ca_key"], str) and captured["ca_key"].startswith("env:")
-    env_var_name = captured["ca_key"].removeprefix("env:")
-    assert captured["extra_env"][env_var_name] == "DECRYPTED-CA-KEY-PEM"
+    assert crl_pem == "CRL-PEM"
+    assert captured["ca_key_pem"] == "DECRYPTED-CA-KEY-PEM"
+    assert captured["index"] == "INDEX"

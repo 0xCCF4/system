@@ -3,20 +3,16 @@ import pytest
 from pki.cli import build_parser, parse_expiry, parse_sans
 
 
-def test_parse_expiry_hours():
-    assert parse_expiry("12h") == "12h"
-
-
 def test_parse_expiry_days():
-    assert parse_expiry("30d") == "720h"
+    assert parse_expiry("30d") == 30
 
 
 def test_parse_expiry_years():
-    assert parse_expiry("1y") == "8760h"
-    assert parse_expiry("3y") == "26280h"  # matches pki/ca-config.json's server profile
+    assert parse_expiry("1y") == 365
+    assert parse_expiry("3y") == 1095  # matches pki/ca-config.json's server profile
 
 
-@pytest.mark.parametrize("bad", ["30", "d30", "0d", "-5d", "5x", "", "h"])
+@pytest.mark.parametrize("bad", ["30", "d30", "0d", "-5d", "5x", "", "d", "12h"])
 def test_parse_expiry_rejects_invalid(bad):
     with pytest.raises(Exception):
         parse_expiry(bad)
@@ -28,6 +24,19 @@ def test_parses_init_defaults():
     assert args.cn == "0xCCF4 CA"
     assert args.recipients is None
     assert args.force is False
+    assert args.key_algo == "mldsa87"
+    assert args.expire is None
+
+
+def test_parses_init_with_p384_and_expire():
+    args = build_parser().parse_args(["init", "--key-algo", "p384", "--expire", "3y"])
+    assert args.key_algo == "p384"
+    assert args.expire == 1095
+
+
+def test_parses_init_rejects_unknown_key_algo():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["init", "--key-algo", "ed25519"])
 
 
 def test_parses_init_with_force():
@@ -85,28 +94,23 @@ def test_parses_issue_repo_relative_defaults():
     assert args.ca_key is None
     assert args.config is None
     assert args.expire is None
-    assert args.rsa4096 is False
+    assert args.key_algo == "p384"
     assert args.domain is None
 
 
 def test_parses_issue_with_rsa4096():
-    args = build_parser().parse_args(["issue", "x", "--cn", "x.example", "--rsa4096"])
-    assert args.rsa4096 is True
+    args = build_parser().parse_args(["issue", "x", "--cn", "x.example", "--key-algo", "rsa4096"])
+    assert args.key_algo == "rsa4096"
 
 
 def test_parses_issue_with_expire_days():
     args = build_parser().parse_args(["issue", "x", "--cn", "x.example", "--expire", "30d"])
-    assert args.expire == "720h"
+    assert args.expire == 30
 
 
 def test_parses_issue_with_expire_years():
     args = build_parser().parse_args(["issue", "x", "--cn", "x.example", "--expire", "1y"])
-    assert args.expire == "8760h"
-
-
-def test_parses_issue_with_expire_hours():
-    args = build_parser().parse_args(["issue", "x", "--cn", "x.example", "--expire", "12h"])
-    assert args.expire == "12h"
+    assert args.expire == 365
 
 
 def test_parses_issue_with_invalid_expire_rejected():
@@ -114,25 +118,9 @@ def test_parses_issue_with_invalid_expire_rejected():
         build_parser().parse_args(["issue", "x", "--cn", "x.example", "--expire", "30"])  # no unit suffix
 
 
-def test_parses_issue_ocsp():
-    args = build_parser().parse_args(["issue-ocsp"])
-    assert args.command == "issue-ocsp"
-    assert args.identity is None
-    assert args.ca is None
-    assert args.recipients is None
-    assert args.domain is None
-
-
 def test_parses_issue_with_explicit_domain():
     args = build_parser().parse_args(["issue", "x", "--cn", "x.example", "--domain", "example.com"])
     assert args.domain == "example.com"
-
-
-def test_parses_issue_ocsp_with_recipients():
-    args = build_parser().parse_args(
-        ["issue-ocsp", "--recipient", "age1abc...", "--recipient", "ssh-ed25519 AAAA..."]
-    )
-    assert args.recipients == ["age1abc...", "ssh-ed25519 AAAA..."]
 
 
 def test_parses_revoke():
@@ -153,16 +141,10 @@ def test_parses_gencrl():
     assert args.identity is None
     assert args.ca is None
     assert args.ca_key is None
+    assert args.expire == 365
 
 
 def test_parses_status():
     args = build_parser().parse_args(["status"])
     assert args.command == "status"
 
-
-def test_parses_sync_db():
-    args = build_parser().parse_args(["sync-db", "--db", "out.db", "--db-config", "out.json"])
-    assert args.command == "sync-db"
-    assert args.ledger is None
-    assert str(args.db) == "out.db"
-    assert str(args.db_config) == "out.json"

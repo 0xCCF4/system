@@ -57,14 +57,23 @@ with lib;
       };
       passwordMountPoint = name: "/run/secrets/mailserver-${name}-password";
 
+      # RSA-4096 DKIM key; a new key needs a new selector (suffix), the DNS record follows itself
+      dkim = { ident = "dkim-key-rsa4096"; generator = "dkim-rsa-4096"; selectorSuffix = "dkim2"; };
       dkimKeyIdentifier = noxa.lib.secrets.computeIdentifier {
         module = "mailserver";
-        ident = "dkim-key";
+        ident = dkim.ident;
         hosts = [ "lux" ];
       };
       dkimPublicKeyFile = config.age.secrets.${dkimKeyIdentifier}.rekeyFile + ".pub";
       # e.g. `example-dkim` for example.org, the `s=` of every signature.
-      dkimSelector = "${head (splitString "." domain)}-dkim";
+      dkimSelector = "${head (splitString "." domain)}-${dkim.selectorSuffix}";
+
+      dkimRsaGenerator = bits: { pkgs, file, ... }: ''
+        key=$(${pkgs.openssl}/bin/openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:${toString bits})
+        printf '%s\n' "$key" | ${pkgs.openssl}/bin/openssl pkey -pubout -outform DER \
+          | ${pkgs.coreutils}/bin/base64 -w0 > ${escapeShellArg (file + ".pub")}
+        printf '%s\n' "$key"
+      '';
 
       stateDirs = [ "state" "acme" "redis" "nixos" "clamav" ];
 
@@ -105,12 +114,7 @@ with lib;
     {
       # Private key (PEM) is the secret, the base64 DER public key (DKIM `p=`)
       # goes to `<secret>.pub`, same as noxa's nix-store-key generator.
-      age.generators.dkim-rsa = { pkgs, file, ... }: ''
-        key=$(${pkgs.openssl}/bin/openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048)
-        printf '%s\n' "$key" | ${pkgs.openssl}/bin/openssl pkey -pubout -outform DER \
-          | ${pkgs.coreutils}/bin/base64 -w0 > ${escapeShellArg (file + ".pub")}
-        printf '%s\n' "$key"
-      '';
+      age.generators.dkim-rsa-4096 = dkimRsaGenerator 4096;
 
       noxa.secrets.def = map
         (name: {
@@ -121,10 +125,10 @@ with lib;
         })
         passwordAccounts ++ [
         {
-          ident = "dkim-key";
+          ident = dkim.ident;
           module = "mailserver";
           hosts = [ "lux" ];
-          generator.script = "dkim-rsa";
+          generator.script = dkim.generator;
         }
       ];
 
@@ -284,6 +288,7 @@ with lib;
           security.acme = {
             acceptTerms = true;
             defaults.email = "security@${domain}";
+            defaults.keyType = "ec384";
             certs.${fqdn}.listenHTTP = ":80";
           };
           # No carrier until the host configured its veth end, see
@@ -362,13 +367,12 @@ with lib;
 
             storage.path = "/var/lib/mailserver/vmail";
             dkim.keyDirectory = "/var/lib/mailserver/dkim";
-            # The agenix key (see dkim-rsa above) instead of generated ones.
+            # The agenix key (see dkim-rsa-4096 above) instead of generated ones.
             dkim.domains = genAttrs mailDomains (_: {
               selectors.${dkimSelector}.keyFile = "/run/credentials/rspamd.service/dkim.key";
             });
 
-            # Replaced by the unbound instance above.
-            localDnsResolver = false;
+            # DNS: the unbound instance above (the module no longer brings its own resolver).
 
             accounts = {
               "postmaster@${domain}" = {
