@@ -20,6 +20,11 @@ shell and no note. Without --local the bundled agents come first in PATH, so
 
 Writable: the current directory, the scratchpad of this project, the state of the
 agents (pi: ~/.pi, claude: ~/.claude and ~/.claude.json) and the paths of --rw.
+A --rw or --ro spec is PATH, or SRC:DEST to put the path somewhere else in the box:
+`box --rw /srv/models:/models` mounts the host folder /srv/models at /models, and
+`box --ro ../data:/data` does the same read-only from a relative path. bwrap creates
+DEST when it does not exist. A moved path is bound after the workspace and the state,
+so a DEST inside them is not hidden.
 The rest of $HOME is an empty directory that the box creates and deletes: writable,
 hidden and short-lived. It has to be writable, because an agent that saves its
 configuration atomically writes a lock and a temporary file beside the configuration
@@ -241,11 +246,16 @@ FLAGS: tuple[Flag, ...] = (
     ),
     Flag(
         "rw",
-        "also make PATH writable in the box (repeatable)",
+        "also make PATH writable in the box, or SRC:DEST to put it elsewhere (repeatable)",
         value="PATH",
         complete="path",
     ),
-    Flag("ro", "make PATH readable in the box (repeatable)", value="PATH", complete="path"),
+    Flag(
+        "ro",
+        "make PATH readable in the box, or SRC:DEST to put it elsewhere (repeatable)",
+        value="PATH",
+        complete="path",
+    ),
     Flag(
         "dev-bind",
         "bind the device PATH into the box, e.g. /dev/kvm (repeatable)",
@@ -399,6 +409,22 @@ def absolute(path: str, cwd: str) -> str:
     return path if path.startswith("/") else f"{cwd}/{path}"
 
 
+def bind_pair(spec: str, cwd: str) -> tuple[str, str]:
+    """The source and the destination of one --rw or --ro spec: PATH or PATH:DEST.
+
+    Without a colon the path keeps its own place in the box, so source and destination
+    are the same. Relative paths resolve against `cwd`, the directory box was started
+    in. A colon with nothing after it is an error, because bwrap would take an empty
+    destination.
+    """
+    source, colon, dest = spec.partition(":")
+    if not colon:
+        return absolute(source, cwd), absolute(source, cwd)
+    if not source or not dest:
+        raise BoxError(f"a bind needs both paths, SRC:DEST: {spec}")
+    return absolute(source, cwd), absolute(dest, cwd)
+
+
 def resolve(options: Options, environ: Mapping[str, str], cwd: str | None = None) -> Box:
     """Turn the options and the host environment into the facts of the box."""
     home = environ.get("HOME", "")
@@ -441,7 +467,11 @@ def check_workspace(box: Box) -> None:
 
 
 def check_paths(options: Options, cwd: str, exists: Callable[[str], bool] = os.path.exists) -> None:
-    for path in (*options.rw, *options.ro, *options.dev_bind):
+    """Refuse a bind whose source is not on the host. bwrap creates the destination."""
+    for spec in (*options.rw, *options.ro):
+        if not exists(bind_pair(spec, cwd)[0]):
+            raise BoxError(f"no such path: {spec}")
+    for path in options.dev_bind:
         if not exists(absolute(path, cwd)):
             raise BoxError(f"no such path: {path}")
 
@@ -693,14 +723,18 @@ def plan(
     else:
         # --tmpfs: /tmp and $HOME stay in memory and never reach the host
         argv += ["--tmpfs", "/tmp", "--tmpfs", box.home]
-    writable = [absolute(path, box.origin) for path in options.rw]
-    readable = [absolute(path, box.origin) for path in options.ro]
+    writable = [bind_pair(spec, box.origin) for spec in options.rw]
+    readable = [bind_pair(spec, box.origin) for spec in options.ro]
     if not options.no_home:
-        writable += list(agent_paths(agent, box.home))
-    for path in writable:
-        argv += ["--bind", path, path]
-    for path in readable:
-        argv += ["--ro-bind", path, path]
+        writable += [(path, path) for path in agent_paths(agent, box.home)]
+    # a path that keeps its place goes first, so that the workspace and the state below
+    # win over a --rw or --ro of one of their parents. A path that moves goes last.
+    kept = [("--bind", *pair) for pair in writable if pair[0] == pair[1]]
+    kept += [("--ro-bind", *pair) for pair in readable if pair[0] == pair[1]]
+    moved = [("--bind", *pair) for pair in writable if pair[0] != pair[1]]
+    moved += [("--ro-bind", *pair) for pair in readable if pair[0] != pair[1]]
+    for mount, source, dest in kept:
+        argv += [mount, source, dest]
     argv += ["--bind", box.cwd, box.cwd]
     if options.ssh:
         # the ssh directory of the box: its own keys and config, kept on the host
@@ -712,6 +746,9 @@ def plan(
         argv += ["--bind", f"{box.state}/{box.project}", f"{box.state}/{box.project}"]
         # a private nix cache, so the host's ~/.cache/nix stays hidden
         argv += ["--bind", box.cache, "/tmp/.cache/nix"]
+    # a path that moves, after every mount above, so that nothing hides its destination
+    for mount, source, dest in moved:
+        argv += [mount, source, dest]
     argv += ["--chdir", box.cwd, "--clearenv"]
     for name, value in environment(options, box, shell, host_env, agent, bundled):
         argv += ["--setenv", name, value]
