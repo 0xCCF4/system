@@ -92,6 +92,12 @@ in
   # Host-exposed services (SSH, the WireGuard listener) are filtered
   # separately by the standard networking.firewall module, which
   # handles the `input` chain.
+  options.mine.firewall.extraForwardRules = lib.mkOption {
+    type = lib.types.lines;
+    default = "";
+    description = "Accept rules for the forward chain of lux, before its final drop.";
+  };
+
   options.mine.firewall.dnsRateLimitExemptDenic = lib.mkEnableOption ''
     exempting DENIC's network (the .de registry's name server checks, predelegation/NAST,
     which come in bursts) from the rate limit of the public PowerDNS'';
@@ -192,9 +198,6 @@ in
           # caddy -> internet (ACME, its own dnscrypt-proxy upstream, etc.)
           iifname == "ve-caddy" oifname == "wan" accept
 
-          # caddy -> mailserver (HTTP-01 challenges arriving over IPv4)
-          iifname == "ve-caddy" oifname == "ve-mailserver" tcp dport 80 accept
-
           # mailserver -> internet (outbound SMTP, unbound recursion, ACME)
           iifname == "ve-mailserver" oifname == "wan" accept
 
@@ -219,6 +222,9 @@ in
           ''}
           # allow wireguard network communication (IPv4 and IPv6), todo: allow all wireguard interfaces to talk to eachother
           iifname == "cloud-admin" oifname == "cloud-admin" accept
+
+          # from other modules (e.g. hosts/lux/acme.nix: containers -> ns1)
+          ${config.mine.firewall.extraForwardRules}
 
           drop
         }

@@ -24,6 +24,8 @@ let
       osConfig.programs.hyprland.package
   }/bin/hyprctl";
 
+  systemdBin = "${pkgs.systemd}/bin";
+
   luxIp = mineSelf.nixosConfigurations.lux.config.mine.info.public.ipv4;
 in
 {
@@ -98,6 +100,39 @@ in
       type = int;
       default = 95;
       description = "Memory tile: usage (%) at or above this turns the tile red (critical).";
+    };
+
+    backupTile = {
+      enable = mkOption {
+        type = bool;
+        default = true;
+        description = ''
+          Show a backup tile to the left of the CPU tile while a zrb send job
+          runs. The tile shows the transferred and total stream size in GB,
+          read from the running job's journal. A finished run stays for
+          successSeconds green, and for failureSeconds red if it was
+          transferring data before it failed.
+        '';
+      };
+
+      successSeconds = mkOption {
+        type = int;
+        default = 30;
+        description = ''
+          Backup tile: how long (s) a successful run stays on the bar in green
+          after it finished.
+        '';
+      };
+
+      failureSeconds = mkOption {
+        type = int;
+        default = 300;
+        description = ''
+          Backup tile: how long (s) a failed run stays on the bar in red after
+          it finished. A run that fails before it transfers anything does not
+          show at all, so an unreachable backup server stays quiet.
+        '';
+      };
     };
 
     todoLists = mkOption {
@@ -601,6 +636,214 @@ in
           '{text: $text, class: $class, tooltip: $tooltip}'
       '';
 
+      backupScript = pkgs.writers.writePython3Bin "backup-status" { } ''
+        import json
+        import re
+        import subprocess
+        import time
+
+        BIN = "${systemdBin}/"
+        SYSTEMCTL = BIN + "systemctl"
+        JOURNALCTL = BIN + "journalctl"
+
+        UNITS = "zrb-send-*.service"
+        ACTIVE_STATES = ("active", "activating", "deactivating", "reloading")
+
+        # zrb prints one line per active remote every 10 s when stdout is not a
+        # TTY, which is the case for a systemd service:
+        #   primary: 1.2 GB / 3.4 GB (35%) 120.0 MB/s  ETA 12s
+        PROGRESS = re.compile(
+            r"^[^:]+: ([0-9.]+) ([KMGTP]?B) / ([0-9.]+) ([KMGTP]?B) \([0-9]+%\)"
+        )
+        # one terminal line per remote at the end of the transfer
+        DONE = re.compile(r"^[^:]+: done[^0-9]*([0-9.]+) ([KMGTP]?B) in")
+
+        # zrb prints decimal units, so 1 GB is 10^9 B
+        GIGABYTES = {"TB": 1e3, "GB": 1.0, "MB": 1e-3, "KB": 1e-6, "B": 1e-9}
+
+        SUCCESS_HOLD = ${toString cfg.backupTile.successSeconds}
+        FAILURE_HOLD = ${toString cfg.backupTile.failureSeconds}
+
+        PROPS = [
+            "ActiveState",
+            "Result",
+            "ExecMainStartTimestamp",
+            "ExecMainExitTimestamp",
+            "ActiveEnterTimestamp",
+            "InactiveEnterTimestamp",
+            "ActiveExitTimestamp",
+        ]
+
+
+        def run(args):
+            try:
+                done = subprocess.run(args, capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                return ""
+            return done.stdout
+
+
+        def show(unit):
+            args = [SYSTEMCTL, "show", "--timestamp=unix"]
+            for prop in PROPS:
+                args += ["-p", prop]
+            args.append(unit)
+            values = {}
+            for line in run(args).splitlines():
+                key, _, value = line.partition("=")
+                values[key] = value
+            return values
+
+
+        def epoch(value):
+            if not value:
+                return None
+            if value.startswith("@"):
+                value = value[1:]
+            try:
+                number = float(value)
+            except ValueError:
+                return None
+            if number > 1e12:  # --timestamp=unix prints microseconds
+                number /= 1e6
+            return number if number > 0 else None
+
+
+        def journal(unit, since, until=None):
+            args = [
+                JOURNALCTL, "-u", unit, "--no-pager", "-o", "short-unix",
+                "-n", "500", "--since", "@%d" % since,
+            ]
+            if until is not None:
+                args += ["--until", "@%d" % (until + 1)]
+            entries = []
+            for line in run(args).splitlines():
+                fields = line.split(" ", 2)
+                if len(fields) < 3:
+                    continue
+                try:
+                    stamp = float(fields[0])
+                except ValueError:
+                    continue
+                _, _, message = fields[2].partition(": ")
+                entries.append((stamp, message))
+            return entries
+
+
+        def gigabytes(value, unit):
+            return float(value) * GIGABYTES.get(unit, 1.0)
+
+
+        def progress_text(match):
+            sent = gigabytes(match.group(1), match.group(2))
+            total = gigabytes(match.group(3), match.group(4))
+            if total > 0:
+                return "BUP %.1f/%.1f" % (sent, total)
+            return "BUP %.1f/?" % sent
+
+
+        def tooltip(unit, entries):
+            lines = [message for _, message in entries if message]
+            return "\n".join(lines + [unit])
+
+
+        def candidates(now):
+            listing = run([
+                SYSTEMCTL, "list-units", "--type=service", "--all",
+                "--no-legend", "--plain", UNITS,
+            ])
+            names = []
+            for line in listing.splitlines():
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] != "not-found":
+                    names.append(fields[0])
+
+            for unit in names:
+                values = show(unit)
+                start = (
+                    epoch(values.get("ExecMainStartTimestamp"))
+                    or epoch(values.get("ActiveEnterTimestamp"))
+                )
+                if start is None:
+                    continue
+
+                if values.get("ActiveState", "") in ACTIVE_STATES:
+                    progress = [
+                        entry for entry in journal(unit, start)
+                        if PROGRESS.match(entry[1])
+                    ]
+                    if not progress:
+                        continue
+                    yield (
+                        0, -now,
+                        progress_text(PROGRESS.match(progress[-1][1])),
+                        tooltip(unit, progress[-1:]),
+                        [],
+                    )
+                    continue
+
+                end = (
+                    epoch(values.get("InactiveEnterTimestamp"))
+                    or epoch(values.get("ActiveExitTimestamp"))
+                    or epoch(values.get("ExecMainExitTimestamp"))
+                )
+                if end is None or now - end > max(SUCCESS_HOLD, FAILURE_HOLD):
+                    continue
+
+                entries = journal(unit, start, end)
+                age = now - end
+                progress = [
+                    entry for entry in entries
+                    if PROGRESS.match(entry[1])
+                ]
+                other = [
+                    entry for entry in entries
+                    if not PROGRESS.match(entry[1])
+                ]
+                body = progress[-1:] + other[-2:]
+                if values.get("Result") != "success" and not any(
+                    message.startswith("send ") or ": failed" in message
+                    for _, message in other
+                ):
+                    # killed by systemd (timeout, signal, oom): the journal of the
+                    # unit holds no reason, so name the unit result instead
+                    body.append((0, "result: " + values.get("Result", "?")))
+
+                if values.get("Result") == "success":
+                    if age > SUCCESS_HOLD:
+                        continue
+                    done = [entry for entry in entries if DONE.match(entry[1])]
+                    if done:
+                        match = DONE.match(done[-1][1])
+                        size = gigabytes(match.group(1), match.group(2))
+                        text = "BUP %.1f/%.1f" % (size, size)
+                    elif progress:
+                        text = progress_text(PROGRESS.match(progress[-1][1]))
+                    else:
+                        text = "BUP OK"
+                    yield (1, -end, text, tooltip(unit, body), ["success"])
+                    continue
+
+                # A run that never transferred anything is not worth a tile: the
+                # retry loop keeps failing like that while the server is off.
+                if not progress or age > FAILURE_HOLD:
+                    continue
+                yield (1, -end, "BUP FAIL", tooltip(unit, body), ["critical"])
+
+
+        def main():
+            found = sorted(candidates(time.time()))
+            if not found:
+                print(json.dumps({"text": "", "tooltip": ""}))
+                return
+            _, _, text, tip, classes = found[0]
+            print(json.dumps({"text": text, "tooltip": tip, "class": classes}))
+
+
+        if __name__ == "__main__":
+            main()
+      '';
+
       cpuScript = pkgs.writeShellScriptBin "cpu-status" ''
         set -euo pipefail
 
@@ -830,6 +1073,10 @@ in
         cmd = getExe todoScript;
         interval = 60; # 1 min
       });
+      backupPublisher = mkLoopPublisher "backup" (mkIntervalLoop {
+        cmd = getExe backupScript;
+        interval = 2; # 2 sec, a progress line arrives every 10 sec
+      });
       cpuPublisher = mkStreamPublisher "cpu" (getExe cpuScript);
       memPublisher = mkStreamPublisher "mem" (getExe memScript);
       volumePublisher = mkStreamPublisher "volume" (getExe volumeScript);
@@ -838,7 +1085,10 @@ in
 
     in
     {
-      home.packages = mkIf config.programs.waybar.enable [ pkgs.playerctl pkgs.wttrbar citySetterScript weatherScript diskScript networkScript cpuScript memScript volumeScript micScript ];
+      home.packages = mkIf config.programs.waybar.enable (
+        [ pkgs.playerctl pkgs.wttrbar citySetterScript weatherScript diskScript networkScript cpuScript memScript volumeScript micScript ]
+        ++ optional cfg.backupTile.enable backupScript
+      );
 
       systemd.user.targets."waybar-publishers" = mkIf config.programs.waybar.enable {
         Unit = {
@@ -858,6 +1108,9 @@ in
           "waybar-volume" = mkPublisherUnit "volume" volumePublisher;
           "waybar-microphone" = mkPublisherUnit "microphone" micPublisher;
           "waybar-submap" = mkPublisherUnit "submap" submapPublisher;
+        }
+        // lib.optionalAttrs cfg.backupTile.enable {
+          "waybar-backup" = mkPublisherUnit "backup" backupPublisher;
         }
         // lib.optionalAttrs config.programs.todoman.enable {
           "waybar-todo" = mkPublisherUnit "todo" todoPublisher;
@@ -894,21 +1147,22 @@ in
             modules-center = [
               "mpris"
             ];
-            modules-right = [
-              "custom/tomat"
-              "custom/cpu"
-              "custom/mem"
-              "custom/disk"
-              "custom/network"
-              "bluetooth"
-              "battery"
-              "custom/todo"
-              "custom/volume"
-              "custom/microphone"
-              "idle_inhibitor"
-              "tray"
-              "clock"
-            ];
+            modules-right = [ "custom/tomat" ]
+              ++ optional cfg.backupTile.enable "custom/backup"
+              ++ [
+                "custom/cpu"
+                "custom/mem"
+                "custom/disk"
+                "custom/network"
+                "bluetooth"
+                "battery"
+                "custom/todo"
+                "custom/volume"
+                "custom/microphone"
+                "idle_inhibitor"
+                "tray"
+                "clock"
+              ];
 
             "wlr/workspaces" = workspaces;
             "hyprland/workspaces" = workspaces;
@@ -970,6 +1224,14 @@ in
               exec = "${getExe ipcSubscribe} ${sockPath "cpu"}";
               return-type = "json";
               format = "{}";
+              tooltip = true;
+            };
+
+            "custom/backup" = mkIf cfg.backupTile.enable {
+              exec = "${getExe ipcSubscribe} ${sockPath "backup"}";
+              return-type = "json";
+              format = "{}";
+              hide-empty-text = true;
               tooltip = true;
             };
 
@@ -1160,6 +1422,7 @@ in
           /* resource-stat cluster: neutral gray chips, plain-text labels.
              Color only signals something worth noticing - see the
              module-specific override rules below. */
+          #custom-backup,
           #custom-cpu,
           #custom-mem,
           #custom-disk,
@@ -1176,6 +1439,13 @@ in
               margin: 3px 2px;
           }
 
+          /* backup in progress: Stylix violet, so the tile stands out while a
+             zrb send job runs (it is hidden otherwise) */
+          #custom-backup  { background: #${base0E-hex}; color: #${base00-hex}; }
+          /* finished run: green for a success, red for a failure that had
+             started transferring, each for its configured hold time */
+          #custom-backup.success  { background: @green_1; color: #${base00-hex}; }
+          #custom-backup.critical { background: @red_1;   color: #${base00-hex}; }
           #custom-cpu     { background: #${base01-hex}; color: @theme_text_color; }
           #custom-mem     { background: #${base01-hex}; color: @theme_text_color; }
           #custom-mem.warning  { background: @yellow_1; color: #${base00-hex}; }

@@ -29,6 +29,13 @@
       # aeris.deviceAddresses = "10.1.1.4/32"; # jump host into home network
       # aeris.keepAlive = 30;
     };
+
+    externalMembers = {
+      viator = {
+        gateway = "lux";
+        deviceAddresses = "10.1.1.5";
+      };
+    };
   };
   ##
   ##  # Policy: Many have access to this network

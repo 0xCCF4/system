@@ -125,6 +125,11 @@ with builtins;
         client.enable = mkDefault true;
       };
 
+      systemd.services.tor = {
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+      };
+
       home-manager.users = genAttrs config.mine.admins (_: {
         programs.ssh.settings = mapAttrs' unlockEntry unlockTargets;
       });

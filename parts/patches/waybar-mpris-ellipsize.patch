@@ -1,8 +1,8 @@
 --- a/src/modules/mpris/mpris.cpp
 +++ b/src/modules/mpris/mpris.cpp
-@@ -19,7 +19,7 @@
+@@ -24,7 +24,7 @@
  const std::string DEFAULT_FORMAT = "{player} ({status}): {dynamic}";
-
+ 
  Mpris::Mpris(const std::string& id, const Json::Value& config)
 -    : ALabel(config, "mpris", id, DEFAULT_FORMAT, 0, false, true),
 +    : ALabel(config, "mpris", id, DEFAULT_FORMAT, 0, true, true),

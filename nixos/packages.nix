@@ -11,5 +11,6 @@
     kitty # for TERMINFO
     pciutils
     usbutils
+    dix # `nh os switch --target-host` diffs
   ];
 }

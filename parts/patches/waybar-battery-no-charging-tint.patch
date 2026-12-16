@@ -1,8 +1,8 @@
 --- a/src/modules/battery.cpp
 +++ b/src/modules/battery.cpp
-@@ -692,7 +692,11 @@
+@@ -771,7 +771,11 @@
+                          [](char ch) { return ch == ' ' ? '-' : std::tolower(ch); });
    auto format = format_;
-   auto state = getState(capacity, true);
    processEvents(state, status, capacity);
 -  setBarClass(state);
 +  // Only tint the top-level bar window for warning/critical capacity while
@@ -11,5 +11,5 @@
 +  auto bar_state = (status == "discharging") ? state : std::string();
 +  setBarClass(bar_state);
    auto time_remaining_formatted = formatTimeRemaining(time_remaining);
+   auto eta_formatted = formatETA(time_remaining);
    if (tooltipEnabled()) {
-     std::string tooltip_text_default;

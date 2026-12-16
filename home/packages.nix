@@ -146,7 +146,6 @@ with builtins;
           gnome-tweaks
           file-roller
           gnome-calculator
-          gnome-screenshot
           gnome-disk-utility
           gnome-system-monitor
           gnome-font-viewer

@@ -10,12 +10,19 @@
 }:
 with lib;
 {
-  # Host-level mirror of the mail-service-tag option.  The host has no
-  # mailserver and no milter.  The option exists so that the auto-imported
-  # private module (external/private/nixos/mailServiceTags.nix) can set the
-  # service->tag mapping at host level.  The container is a separate eval.
-  # It receives the value via `mailServiceTagServices` below and imports the
-  # full module (mailServiceTag.nix) that builds the milter service.
+  options.mine.services.mailserver.readOnlyAccounts = lib.mkOption {
+    type = lib.types.attrsOf (lib.types.submodule { });
+    default = { };
+    example = { newsletters = { }; };
+    description = ''
+      Receive-only mail accounts, set in external/private. The account `<name>@<domain>`
+      receives all mail to the subdomain `<name>.<domain>` (catch-all; the subdomain gets
+      the mail DNS records of every mail domain, hosts/lux/powerdns.nix) and may log in to
+      read it, but not send: its logins are refused on submission. Its password is the
+      secret `mailserver/<name>-password`.
+    '';
+  };
+
   options.mine.services.mailServiceTag = {
     enable = lib.mkOption {
       type = lib.types.bool;
@@ -49,7 +56,12 @@ with lib;
 
       # Plaintext login passwords of the mail accounts (`<name>-password`
       # secrets), SNM hashes them for dovecot at start.
-      passwordAccounts = [ "postmaster" "vaultwarden" ];
+      passwordAccounts = [ "postmaster" "vaultwarden" ] ++ readOnlyAccounts;
+
+      # Receive-only accounts (set in external/private): <name>@<domain>, catch-all of
+      # <name>.<domain>, no submission.
+      readOnlyAccounts = attrNames config.mine.services.mailserver.readOnlyAccounts;
+      readOnlyDomain = name: "${name}.${domain}";
       passwordIdentifier = name: noxa.lib.secrets.computeIdentifier {
         module = "mailserver";
         ident = "${name}-password";
@@ -75,12 +87,14 @@ with lib;
         printf '%s\n' "$key"
       '';
 
-      stateDirs = [ "state" "acme" "redis" "nixos" "clamav" ];
+      stateDirs = [ "state" "redis" "nixos" "clamav" ];
 
       # The zone apex plus every subdomain in it (hosts/lux/powerdns.nix),
       # mail.<domain> included.
       mailSubdomains = config.mine.services.powerdns.mailSubdomains;
       mailDomains = [ domain ] ++ mailSubdomains;
+
+      clientHost = "vlan.${fqdn}";
 
       autoconfigXml = ''
         <?xml version="1.0" encoding="UTF-8"?>
@@ -89,14 +103,14 @@ with lib;
         ${concatMapStrings (d: "    <domain>${d}</domain>\n") mailDomains}    <displayName>${domain}</displayName>
             <displayShortName>${domain}</displayShortName>
             <incomingServer type="imap">
-              <hostname>${fqdn}</hostname>
+              <hostname>${clientHost}</hostname>
               <port>993</port>
               <socketType>SSL</socketType>
               <authentication>password-cleartext</authentication>
               <username>%EMAILADDRESS%</username>
             </incomingServer>
             <outgoingServer type="smtp">
-              <hostname>${fqdn}</hostname>
+              <hostname>${clientHost}</hostname>
               <port>465</port>
               <socketType>SSL</socketType>
               <authentication>password-cleartext</authentication>
@@ -153,12 +167,14 @@ with lib;
 
       mine.services.geoBlock.exemptPorts.tcp = [ 25 ];
 
-      containers.caddy.config.services.caddy.virtualHosts = {
-        "http://${fqdn}".extraConfig = ''
-          reverse_proxy /.well-known/acme-challenge/* [${config.containers.mailserver.localAddress6}]:80
-          respond 404
-        '';
+      # the receive-only accounts' subdomains: mail DNS records only (MX, SPF, DKIM, MTA-STS)
+      mine.services.powerdns.mailOnlySubdomains = readOnlyAccounts;
 
+      # DNS-01 (hosts/lux/acme.nix); HTTP-01 couldn't validate vlan.<fqdn>, it resolves to
+      # the ULA only. SNM reloads postfix and dovecot on renewal (x509.useACMEHost).
+      mine.acme.containers.mailserver.certs.${fqdn}.extraDomainNames = [ "vlan.${fqdn}" ];
+
+      containers.caddy.config.services.caddy.virtualHosts = {
         "autoconfig.${domain}".extraConfig = autoconfigResponse "/mail/config-v1.1.xml" + ''
           respond 404
         '';
@@ -167,10 +183,6 @@ with lib;
 
       mine.guestUla.containers = [ "mailserver" ];
       noxa.wireguard.interfaces.cloud-admin.dns.extraHosts.${fqdn} = [ config.mine.guestUla.addresses.mailserver ];
-      systemd.services."container@mailserver".postStart = mkAfter ''
-        systemctl --machine=mailserver start --no-block ${escapeShellArg "acme-order-renew-${fqdn}.service"} \
-          || echo "could not trigger the ACME order in the mailserver container" >&2
-      '';
 
       containers.mailserver = {
         autoStart = true;
@@ -183,11 +195,6 @@ with lib;
           state = {
             hostPath = "/persist/data/mailserver/state";
             mountPoint = "/var/lib/mailserver";
-            isReadOnly = false;
-          };
-          acme = {
-            hostPath = "/persist/data/mailserver/acme";
-            mountPoint = "/var/lib/acme";
             isReadOnly = false;
           };
           redis = {
@@ -224,6 +231,7 @@ with lib;
             (import ../../modules/nixos/mine/mailReplyAlias.nix)
             (import ../../modules/nixos/mine/mailMilter.nix)
             (import ../../modules/nixos/mine/mailServiceTag.nix)
+            (import ../../modules/nixos/mine/mailTls.nix)
             mailserver.nixosModules.mailserver
             (import ./container-common.nix { inherit (config.system) stateVersion; inherit (config.time) timeZone; inherit hostAddress6; })
           ];
@@ -260,9 +268,6 @@ with lib;
             services = mailServiceTagServices;
           };
 
-          # lego's standalone HTTP-01 listener (see security.acme below).
-          networking.firewall.allowedTCPPorts = [ 80 ];
-
           networking.nameservers = mkForce [ "::1" ];
           networking.resolvconf.extraOptions = [ "trust-ad" ];
           services.unbound = {
@@ -285,17 +290,6 @@ with lib;
             };
           };
 
-          security.acme = {
-            acceptTerms = true;
-            defaults.email = "security@${domain}";
-            defaults.keyType = "ec384";
-            certs.${fqdn}.listenHTTP = ":80";
-          };
-          # No carrier until the host configured its veth end, see
-          # container@mailserver's postStart above.
-          systemd.services."acme-order-renew-${fqdn}".serviceConfig.ExecCondition =
-            "${pkgs.gnugrep}/bin/grep -qx 1 /sys/class/net/eth0/carrier";
-
           services.postfix.settings.main.inet_protocols = "ipv6";
 
           services.postfix.settings.main.mynetworks = [ ];
@@ -304,6 +298,15 @@ with lib;
             "reject_unauth_destination"
           ];
           services.postfix.setSendmail = false;
+
+          # Read-only logins: refused on submission/submissions before SNM's
+          # permit_sasl_authenticated
+          services.postfix.mapFiles."readonly_logins" = pkgs.writeText "readonly_logins"
+            (concatMapStrings (name: "${name}@${domain} REJECT This account is read-only.\n") readOnlyAccounts);
+          services.postfix.submissionOptions.smtpd_client_restrictions =
+            mkForce "check_sasl_access,hash:/etc/postfix/readonly_logins,permit_sasl_authenticated,reject";
+          services.postfix.submissionsOptions.smtpd_client_restrictions =
+            mkForce "check_sasl_access,hash:/etc/postfix/readonly_logins,permit_sasl_authenticated,reject";
 
           # rspamd's url_redirector requests the URL shorteners found in mails (bit.ly
           # etc.) to resolve them: per-recipient tracking links would confirm to the
@@ -377,13 +380,19 @@ with lib;
             accounts = {
               "postmaster@${domain}" = {
                 passwordFile = passwordMountPoint "postmaster";
-                aliases = [ "@${domain}" ] ++ map (d: "@${d}") mailSubdomains;
+                aliases = [ "@${domain}" ] ++ map (d: "@${d}") (subtractLists (map readOnlyDomain readOnlyAccounts) mailSubdomains);
               };
               "info@vault.${domain}" = {
                 passwordFile = passwordMountPoint "vaultwarden";
                 sendOnly = true;
               };
-            };
+            } // listToAttrs (map
+              (name: nameValuePair "${name}@${domain}" {
+                passwordFile = passwordMountPoint name;
+                # catchAll, not an `@` alias: receives only, no sender rights.
+                catchAll = [ (readOnlyDomain name) ];
+              })
+              readOnlyAccounts);
           };
         };
       };

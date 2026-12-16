@@ -150,9 +150,10 @@ with noxa.lib.net.types;
           };
           services.tor = {
             wantedBy = [ "initrd.target" ];
-            wants = [ "tor-prepare-conf-dir.service" ];
+            wants = [ "tor-prepare-conf-dir.service" "network-online.target" ];
             after = [
               "network.target"
+              "network-online.target"
               "initrd-nixos-copy-secrets.service"
               "tor-prepare-conf-dir.service"
             ];

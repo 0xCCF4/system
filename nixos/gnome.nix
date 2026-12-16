@@ -64,7 +64,7 @@ with lib;
         gnome-logs
         gnome-maps
         gnome-music
-        gnome-screenshot
+        # removed upstream in nixpkgs 0e38b80: gnome-screenshot removed, gnome-shell has native screenshot support
         gnome-system-monitor
         gnome-weather
         gnome-disk-utility

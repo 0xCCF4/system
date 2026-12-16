@@ -51,10 +51,8 @@ with lib;
       # (caddy chowns it inside the container, LogsDirectory)
       systemd.tmpfiles.rules = [ "d /var/log/containers/caddy 0750 root root -" ];
 
-      # ACME HTTP-01: Let's Encrypt validates from several, unpublished regions, also
-      # outside the geo-block list. Port 80 only redirects to HTTPS (geo-blocked) and answers
-      # ACME challenges, asserted in the container below.
-      mine.services.geoBlock.exemptPorts.tcp = [ 80 ];
+      # certificates for the vhosts, set up in the container below
+      mine.acme.containers.caddy = { };
 
       containers.caddy = {
         autoStart = true;
@@ -86,9 +84,9 @@ with lib;
         config = { pkgs, ... }: {
           imports = [
             (import ./container-common.nix { inherit (config.system) stateVersion; inherit (config.time) timeZone; inherit hostAddress6; })
-            # port 80 is not geo-blocked: plain HTTP sites may only redirect, answer ACME
-            # challenges or send fixed text (staticPlainHttp, no upstream behind it); the HTTPS
-            # sites get caddy's automatic redirect
+            # port 80 is not geo-blocked: plain HTTP sites may only redirect or send fixed
+            # text (staticPlainHttp, no upstream behind it); the HTTPS sites get caddy's
+            # automatic redirect
             ({ config, lib, ... }: {
               options.mine.caddy.staticPlainHttp = lib.mkOption {
                 type = lib.types.listOf lib.types.str;
@@ -99,14 +97,49 @@ with lib;
                 (name: vhost: {
                   assertion = !(lib.hasPrefix "http://" vhost.hostName)
                     || lib.hasInfix "redir https://" vhost.extraConfig
-                    || lib.hasInfix "/.well-known/acme-challenge/" vhost.extraConfig
                     || (lib.elem vhost.hostName config.mine.caddy.staticPlainHttp
                       && !(lib.hasInfix "reverse_proxy" vhost.extraConfig)
                       && !(lib.hasInfix "file_server" vhost.extraConfig));
-                  message = "caddy: ${name} serves plain HTTP, port 80 is only for redirects to HTTPS, ACME challenges and fixed text (mine.caddy.staticPlainHttp).";
+                  message = "caddy: ${name} serves plain HTTP, port 80 is only for redirects to HTTPS and fixed text (mine.caddy.staticPlainHttp).";
                 })
                 config.services.caddy.virtualHosts;
             })
+            # Certificates: DNS-01 through lego (hosts/lux/acme.nix), caddy itself never
+            # requests one (auto_https disable_certs below). Every HTTPS vhost without
+            # `tls internal` gets a certificate of its own name, the mta-sts.<mail domain>
+            # policy hosts one together. The NixOS caddy module loads it (useACMEHost: tls
+            # with the files, group, reload on renewal, ordering after the first order).
+            ({ config, lib, ... }:
+              let
+                needsCert = vhost: !(lib.hasPrefix "http://" vhost.hostName)
+                  && !(lib.hasInfix "tls internal" vhost.extraConfig);
+                certFor = hostName: if lib.hasPrefix "mta-sts." hostName then "mta-sts.${domain}" else hostName;
+                names = map (vhost: vhost.hostName)
+                  (lib.filter needsCert (lib.attrValues config.services.caddy.virtualHosts));
+              in
+              {
+                options.services.caddy.virtualHosts = lib.mkOption {
+                  type = lib.types.attrsOf (lib.types.submodule ({ config, ... }: {
+                    config.useACMEHost = lib.mkDefault (if needsCert config then certFor config.hostName else null);
+                  }));
+                };
+
+                config.security.acme.certs = lib.mapAttrs
+                  (certName: certNames: {
+                    domain = if lib.elem certName certNames then certName else lib.head certNames;
+                    extraDomainNames = lib.filter
+                      (name: name != (if lib.elem certName certNames then certName else lib.head certNames))
+                      certNames;
+                  })
+                  (lib.groupBy certFor names);
+
+                config.assertions = lib.mapAttrsToList
+                  (name: vhost: {
+                    assertion = !(needsCert vhost) || vhost.useACMEHost != null;
+                    message = "caddy: ${name} is an HTTPS vhost without a certificate (useACMEHost), caddy requests none itself.";
+                  })
+                  config.services.caddy.virtualHosts;
+              })
             # Bitwarden clients send their access token in the query (websocket), it does
             # not belong in the access logs (vhosts with an own logFormat keep it)
             ({ lib, ... }: {
@@ -127,11 +160,11 @@ with lib;
 
           services.caddy = {
             enable = true;
+            # The certificates come from lego (DNS-01, hosts/lux/acme.nix, P-384 keys), caddy
+            # requests none: a vhost without one fails its TLS handshakes instead of falling
+            # back to an HTTP-01/TLS-ALPN order. The HTTP -> HTTPS redirects stay.
             globalConfig = ''
-              email security@${domain}
-              acme_ca https://acme-v02.api.letsencrypt.org/directory
-              # P-384 certificate keys instead of P-256 (until ML-DSA certificates exist)
-              key_type p384
+              auto_https disable_certs
             '';
           };
 

@@ -441,9 +441,6 @@ in
         '';
       };
 
-      # A real, publicly-trusted cert via Caddy's own automatic HTTP-01 ACME (no explicit
-      # issuer needed -- Caddy handles it by default). Requires the hostname to have a real,
-      # publicly-resolvable and reachable A/AAAA record. Pin TLS to 1.3-only.
       certVirtualHost =
         hostname: routeName: route: {
           extraConfig = ''

@@ -11,6 +11,16 @@
 }:
 with lib;
 {
+  options.mine.services.powerdns.mailOnlySubdomains = mkOption {
+    type = types.listOf types.str;
+    default = [ ];
+    example = [ "newsletters" ];
+    description = ''
+      Labels of subdomains that only receive mail: no A/AAAA, but MX, SPF, DKIM and
+      MTA-STS like every subdomain. Set by hosts/lux/mailserver.nix (receive-only accounts).
+    '';
+  };
+
   options.mine.services.powerdns.mailSubdomains = mkOption {
     type = types.listOf types.str;
     default = [];
@@ -110,6 +120,8 @@ with lib;
       tsigKeySecret = config.age.secrets.${tsigKeySecretIdentifier};
       tsigKeyName = "${domain}.${config.mine.info.public.ipv4}";
 
+      acmeContainers = config.mine.acme.containers;
+
       secondaries = config.mine.services.powerdns.secondaries;
 
       mailBackup = config.mine.services.powerdns.mailBackup;
@@ -160,33 +172,12 @@ with lib;
         "_smtp._tls".TXT = [ "v=TLSRPTv1; rua=mailto:postmaster+tlsrpt@${domain}" ];
       };
 
-      zoneRecords = with dns.lib.combinators; {
-        TTL = 86400; # 24h
-        SOA = {
-          nameServer = "ns1.${domain}.";
-          adminEmail = "security@${domain}";
-          # Placeholder, the real serial is filled in at pdns start by
-          # pdns-zone-serial (see below).
-          serial = 0;
-          refresh = 86400; # 24h
-          retry = 14400; # 4h
-          expire = 604800; # 7 days
-          minimum = 3600; # 1h
-        };
-        A = [ config.mine.info.public.ipv4 ];
-        AAAA = [ config.containers.caddy.localAddress6 ];
-        TXT = [ "v=spf1 mx${optionalString (mailBackup.mode == "backup") " include:${mailBackup.spfInclude}"} -all" ];
-        # Every subdomain is a mail domain too, with the same MX as the apex.
-        subdomains = mapAttrs (_: records:
-          records // {
-            inherit MX DKIM;
-            TXT = [ "v=spf1 include:${domain} -all" ];
-            subdomains = (records.subdomains or { }) // mtaStsRecords;
-          }
-        ) ({
+      # The subdomains that are mail domains too
+      mailDomainRecords = {
           mail = {
             AAAA = [ config.containers.mailserver.localAddress6 ];
             A = [ config.mine.info.public.ipv4 ];
+            subdomains.vlan.AAAA = [ config.mine.guestUla.addresses.mailserver ];
           };
           ns1 = {
             A = [ config.mine.info.public.ipv4 ];
@@ -217,7 +208,7 @@ with lib;
             AAAA = [ config.containers.caddy.localAddress6 ];
           }; # connectivity/captive portal check of the laptops (hosts/lux/connectivity_check.nix), plain HTTP
           mx = { }; # mail only: no A/AAAA, gets MX, SPF, DKIM and MTA-STS like every subdomain
-        } // {
+        } // genAttrs config.mine.services.powerdns.mailOnlySubdomains (_: { }) // {
           ${removeSuffix ".${domain}" config.mine.services.matrix.domains.turn} = {
             A = [ config.mine.info.public.ipv4 ];
             AAAA = [ config.containers.mtx-co-v6.localAddress6 ];
@@ -230,12 +221,41 @@ with lib;
               AAAA = [ config.containers.caddy.localAddress6 ];
             })
             (removeAttrs config.mine.services.matrix.domains [ "turn" ])
-        )) // {
+        );
+
+      zoneRecords = with dns.lib.combinators; {
+        TTL = 86400; # 24h
+        SOA = {
+          nameServer = "ns1.${domain}.";
+          adminEmail = "security@${domain}";
+          # Placeholder, the real serial is filled in at pdns start by
+          # pdns-zone-serial (see below).
+          serial = 0;
+          refresh = 86400; # 24h
+          retry = 14400; # 4h
+          expire = 604800; # 7 days
+          minimum = 3600; # 1h
+        };
+        A = [ config.mine.info.public.ipv4 ];
+        AAAA = [ config.containers.caddy.localAddress6 ];
+        TXT = [ "v=spf1 mx${optionalString (mailBackup.mode == "backup") " include:${mailBackup.spfInclude}"} -all" ];
+        # Every subdomain is a mail domain too, with the same MX as the apex.
+        subdomains = mapAttrs (_: records:
+          records // {
+            inherit MX DKIM;
+            TXT = [ "v=spf1 include:${domain} -all" ];
+            subdomains = (records.subdomains or { }) // mtaStsRecords;
+          }
+        ) mailDomainRecords // {
           autoconfig = {
             A = [ config.mine.info.public.ipv4 ];
             AAAA = [ config.containers.caddy.localAddress6 ];
           };
-        } // backupDkim // mtaStsRecords;
+        }
+        # ACME DNS-01 (hosts/lux/acme.nix): the challenge zones delegated to ns1 itself and
+        # the _acme-challenge CNAMEs of every certificate name into them
+        // config.mine.acme.challengeRecords
+        // backupDkim // mtaStsRecords;
         inherit MX DKIM;
         # Receivers reject mail failing both aligned SPF and aligned DKIM.
         # Subdomains without their own _dmarc record fall back to this one.
@@ -327,7 +347,7 @@ with lib;
       mine.services.geoBlock.exemptPorts.udp = [ 53 ];
 
       mine.services.powerdns.mailSubdomains = map (sub: "${sub}.${domain}")
-        (attrNames (removeAttrs zoneRecords.subdomains ([ "autoconfig" ] ++ attrNames backupDkim ++ attrNames mtaStsRecords)));
+        (attrNames mailDomainRecords);
 
       containers.caddy.config.services.caddy.virtualHosts = listToAttrs (map
         (mailDomain: nameValuePair "mta-sts.${mailDomain}" {
@@ -399,12 +419,21 @@ with lib;
 
           environment.systemPackages = [ pkgs.pdns ];
 
+          # The ACME zones as `native`: no NOTIFY/AXFR to the secondaries, only ns1
+          # serves them (the delegations name ns1 alone).
           environment.etc."powerdns/named.conf".text = ''
             zone "${domain}" {
               type master;
               file "/run/pdns/zones/${domain}.zone";
             };
-          '';
+          '' + concatMapStrings
+            (z: ''
+              zone "${z.zone}" {
+                type native;
+                file "${z.hostPath}/zone";
+              };
+            '')
+            (attrValues acmeContainers);
 
           services.powerdns = {
             enable = true;
@@ -412,6 +441,8 @@ with lib;
               launch=bind
               bind-config=/etc/powerdns/named.conf
               bind-dnssec-db=/var/lib/powerdns/dnssec.sqlite3
+              # reload changed zone files (the ACME challenge zones, hosts/lux/acme.nix)
+              bind-check-interval=2
 
               # IPv6-only
               local-address=::
@@ -478,6 +509,14 @@ with lib;
               if ${pkgs.pdns}/bin/pdnsutil show-zone ${domain} 2>&1 | ${pkgs.gnugrep}/bin/grep -q "Zone is not actively secured"; then
                 ${pkgs.pdns}/bin/pdnsutil secure-zone ${domain}
               fi
+            ''}"
+          ];
+
+          # NOTIFY on restart
+          systemd.services.pdns.serviceConfig.ExecStartPost = [
+            "+${pkgs.writeShellScript "pdns-notify-secondaries" ''
+              ${pkgs.pdns}/bin/pdns_control --socket-dir=/run/pdns notify ${domain} \
+                || echo "could not queue the NOTIFY for ${domain}" >&2
             ''}"
           ];
         };
