@@ -104,23 +104,47 @@ with lib;
                 })
                 config.services.caddy.virtualHosts;
             })
-            # Certificates: DNS-01 through lego (hosts/lux/acme.nix), caddy itself never
-            # requests one (auto_https disable_certs below). Every HTTPS vhost without
-            # `tls internal` gets a certificate of its own name, the mta-sts.<mail domain>
-            # policy hosts one together. The NixOS caddy module loads it (useACMEHost: tls
-            # with the files, group, reload on renewal, ordering after the first order).
+            # Certificates: `mine.services.caddyProxy.routes.*.cert` decides per vhost.
+            # "public" means lego, DNS-01 (hosts/lux/acme.nix). The NixOS caddy module
+            # loads its files (useACMEHost: tls with the files, group, reload on renewal,
+            # ordering after the first order), and the mta-sts.<mail domain> policy shares
+            # one certificate. "self" loads the leaf issued offline by `pki` from
+            # mine.services.caddyProxy.selfCertDir. "internal" uses caddy's own CA.
+            #
+            # For "self": issue with `pki issue <name> --cn <hostname> --san <hostname>`
+            # (pki/README.md), install the leaf followed by pki/root-ca.pem as
+            # /persist/data/caddy/pki/<hostname>/cert.pem, and the key as key.pem there
+            # (mode 0600, owner caddy). There is no renewal, so issue again and reload.
+            # Hand the files to the container's caddy user:
+            # `nixos-container run caddy -- chown -R caddy:caddy /var/lib/caddy/pki`.
+            # Caddy refuses to start while the files are missing.
             ({ config, lib, ... }:
               let
-                needsCert = vhost: !(lib.hasPrefix "http://" vhost.hostName)
-                  && !(lib.hasInfix "tls internal" vhost.extraConfig);
+                # written by mine.services.caddyProxy on the host
+                certModeOf = hostName: config.mine.caddy.certMode.${hostName} or "public";
+                needsACME = vhost: !(lib.hasPrefix "http://" vhost.hostName)
+                  && certModeOf vhost.hostName == "public";
                 certFor = hostName: if lib.hasPrefix "mta-sts." hostName then "mta-sts.${domain}" else hostName;
                 names = map (vhost: vhost.hostName)
-                  (lib.filter needsCert (lib.attrValues config.services.caddy.virtualHosts));
+                  (lib.filter needsACME (lib.attrValues config.services.caddy.virtualHosts));
+                anyInternal = lib.any
+                  (vhost: certModeOf vhost.hostName == "internal")
+                  (lib.attrValues config.services.caddy.virtualHosts);
               in
               {
+                options.mine.caddy.certMode = lib.mkOption {
+                  type = lib.types.attrsOf (lib.types.enum [ "public" "self" "internal" ]);
+                  default = { };
+                  description = ''
+                    Certificate source per vhost hostname, written by
+                    mine.services.caddyProxy on the host. Unlisted hostnames count as
+                    "public".
+                  '';
+                };
+
                 options.services.caddy.virtualHosts = lib.mkOption {
                   type = lib.types.attrsOf (lib.types.submodule ({ config, ... }: {
-                    config.useACMEHost = lib.mkDefault (if needsCert config then certFor config.hostName else null);
+                    config.useACMEHost = lib.mkDefault (if needsACME config then certFor config.hostName else null);
                   }));
                 };
 
@@ -133,10 +157,19 @@ with lib;
                   })
                   (lib.groupBy certFor names);
 
+                # A vhost with `cert = "internal"` needs caddy's own issuance.
+                # Automatic certificate management is all-or-nothing per server. So the
+                # switch that keeps caddy from ordering Let's Encrypt certificates stays
+                # off in that case. Loaded certificates are never re-ordered by automatic
+                # HTTPS, so "public" and "self" are unaffected.
+                config.services.caddy.globalConfig = lib.optionalString (!anyInternal) ''
+                  auto_https disable_certs
+                '';
+
                 config.assertions = lib.mapAttrsToList
                   (name: vhost: {
-                    assertion = !(needsCert vhost) || vhost.useACMEHost != null;
-                    message = "caddy: ${name} is an HTTPS vhost without a certificate (useACMEHost), caddy requests none itself.";
+                    assertion = !(needsACME vhost) || vhost.useACMEHost != null;
+                    message = "caddy: ${name} gets a Let's Encrypt certificate but has no useACMEHost.";
                   })
                   config.services.caddy.virtualHosts;
               })
@@ -158,15 +191,9 @@ with lib;
             })
           ];
 
-          services.caddy = {
-            enable = true;
-            # The certificates come from lego (DNS-01, hosts/lux/acme.nix, P-384 keys), caddy
-            # requests none: a vhost without one fails its TLS handshakes instead of falling
-            # back to an HTTP-01/TLS-ALPN order. The HTTP -> HTTPS redirects stay.
-            globalConfig = ''
-              auto_https disable_certs
-            '';
-          };
+          # Whether caddy orders certificates itself (`auto_https`) is decided in
+          # the certificate module above. The HTTP -> HTTPS redirects stay either way.
+          services.caddy.enable = true;
 
           services.anubis.defaultOptions.settings.ED25519_PRIVATE_KEY_HEX_FILE =
             "%d/anubis-ed25519-key";

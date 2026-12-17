@@ -111,6 +111,36 @@ let
 
   carrier = "${pkgs.gnugrep}/bin/grep -qx 1 /sys/class/net/eth0/carrier";
 
+  # Seconds the container's postStart keeps trying to reach the machine transport and
+  # start the orders there. machined registers a restarted container a moment later.
+  triggerWait = 120;
+
+  # A local account file with a key but no registration breaks every order in lego 5.x.
+  # AccountsStorage.getAccount (nixos/modules/security/acme/) sets NeedsRecovery.
+  # `lego run` then only asks the CA whether it knows the key, and fails with
+  # acme:accountDoesNotExist. The first `lego accounts register` writes the key and
+  # account.json before it registers. An interruption in that window leaves that state,
+  # and every later order fails. This script drops such an account file. The next run
+  # creates a new key and registers. A registered account with its key stays.
+  dropUnregisteredAccount = pkgs.writeShellApplication {
+    name = "acme-drop-unregistered-account";
+    runtimeInputs = [ pkgs.coreutils pkgs.jq ];
+    text = ''
+      shopt -s nullglob
+      for account in /var/lib/acme/.lego/accounts/*/*/*/account.json; do
+        # .registration is null until the CA confirmed the account. The key file next
+        # to it has to exist too.
+        id=$(jq -r '.id // .email // empty' "$account" 2>/dev/null || true)
+        status=$(jq -r '.registration.status // empty' "$account" 2>/dev/null || true)
+        if [ "$status" = valid ] && [ -n "$id" ] && [ -e "$(dirname "$account")/$id.key" ]; then
+          continue
+        fi
+        echo "dropping $account (registration: ''${status:-none}): the next order registers anew" >&2
+        rm -f "$account"
+      done
+    '';
+  };
+
   # The part of a container's configuration this module adds.
   containerModule = name: ccfg: { config, pkgs, ... }: {
     security.acme = {
@@ -142,6 +172,10 @@ let
 
     systemd.services = mapAttrs'
       (cert: _: nameValuePair "acme-order-renew-${cert}" {
+        # not only at boot: the guard below has to see the account state of this run.
+        # That holds for a refresh timer or a manual start of the order too.
+        wants = [ "acme-drop-unregistered-account.service" ];
+        after = [ "acme-drop-unregistered-account.service" ];
         serviceConfig = {
           # the exec script writes the zone file (ProtectSystem=strict)
           ReadWritePaths = [ ccfg.zoneDir ];
@@ -149,6 +183,58 @@ let
           # postStart below, which starts the orders then
           ExecCondition = carrier;
         };
+      })
+      config.security.acme.certs
+    // optionalAttrs (config.security.acme.certs != { }) {
+      # before acme-setup, because every acme unit is ordered after it. The account
+      # service included, which otherwise sees the unregistered account and skips.
+      acme-drop-unregistered-account = {
+        description = "Drop a locally saved ACME account that the CA does not know";
+        wantedBy = [ "acme-setup.service" ];
+        before = [ "acme-setup.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = getExe dropUnregisteredAccount;
+        };
+      };
+
+      # The host brings the container's veth up only after the container started, so
+      # eth0 has no carrier during the boot. Wait here for it, then start the orders.
+      # A plain service and not a oneshot: a boot job that runs this long keeps the
+      # container from reporting ready, and the host then kills it on its start timeout.
+      acme-trigger = {
+        description = "Start the ACME orders once eth0 has a carrier";
+        wantedBy = [ "multi-user.target" ];
+        path = [ pkgs.coreutils config.systemd.package ];
+        script = ''
+          for _ in $(seq ${toString triggerWait}); do
+            if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ]; then
+              systemctl start --no-block ${escapeShellArgs
+                (map (cert: "acme-order-renew-${cert}.service") (attrNames config.security.acme.certs))}
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "eth0 has no carrier after ${toString triggerWait}s, the ACME orders wait for the timer" >&2
+        '';
+      };
+    }
+    // mapAttrs'
+      (cert: _: nameValuePair "acme-${cert}" {
+        # The orders stay out of the boot transaction. The container counts as ready
+        # once its last job finished. A boot that waits for the orders hits the
+        # start timeout of container@<name>. The host then kills the container in the
+        # not the container's postStart, which runs before the host set up the veth
+        wants = mkForce [ "acme-setup.service" ];
+      })
+      config.security.acme.certs;
+
+    systemd.timers = mapAttrs'
+      (cert: _: nameValuePair "acme-renew-${cert}" {
+        # Persistent=yes fires a missed elapse at boot. /var is wiped in an ephemeral
+        # container, so it holds no timer stamp. Every boot then starts all orders again
+        # and the container start waits for them.
+        timerConfig.Persistent = mkForce false;
       })
       config.security.acme.certs;
 
@@ -289,13 +375,18 @@ in
               ${getExe ccfg.script} init
             '';
           };
-          # the orders skip themselves while the container has no network yet (the
-          # carrier ExecCondition above), start them once the host configured it
-          "container@${name}".postStart = mkAfter ''
-            systemctl --machine=${name} start --no-block ${escapeShellArgs
-              (map (cert: "acme-order-renew-${cert}.service") (attrNames config.containers.${name}.config.security.acme.certs))} \
-              || echo "could not trigger the ACME orders in the ${name} container" >&2
-          '';
+          # The orders skip themselves while the container has no network yet (the
+          # carrier ExecCondition above). The host configures the container's veth in
+          # the container unit's postStart. A trigger from there is too early.
+          # `systemctl --machine=<name>` needs machined, and machined rejects a
+          # container that is still booting ("No such process") for as long as the boot
+          # takes. The container polls its own interface instead.
+          "container@${name}" = {
+            # a backstop only: the orders no longer hold up the boot (see the
+            # acme-<cert> override above), a container that needs this long is broken.
+            # the containers module sets 1min, which a busy container boot can exceed
+            serviceConfig.TimeoutStartSec = mkForce "10min";
+          };
         })
         cfg.containers);
 

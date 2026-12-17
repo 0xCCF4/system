@@ -231,7 +231,6 @@ with lib;
             (import ../../modules/nixos/mine/mailReplyAlias.nix)
             (import ../../modules/nixos/mine/mailMilter.nix)
             (import ../../modules/nixos/mine/mailServiceTag.nix)
-            (import ../../modules/nixos/mine/mailTls.nix)
             mailserver.nixosModules.mailserver
             (import ./container-common.nix { inherit (config.system) stateVersion; inherit (config.time) timeZone; inherit hostAddress6; })
           ];

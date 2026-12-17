@@ -22,6 +22,19 @@ in
       '';
     };
 
+    selfCertDir = mkOption {
+      type = types.str;
+      default = "/var/lib/caddy/pki";
+      description = ''
+        Directory, inside the caddy container, that holds the certificates of
+        `routes.*.cert = "self"`: `<selfCertDir>/<hostname>/cert.pem` (the leaf followed by
+        the CA root, so a client builds the chain without an AIA fetch) and `key.pem`.
+        On lux this is `/persist/data/caddy/pki` on the host, inside the container's
+        existing `/var/lib/caddy` mount, so it needs no new bind mount. Caddy refuses to
+        start while a `self` vhost's files are missing, so install them before the deploy.
+      '';
+    };
+
     routes = mkOption {
       default = { };
       description = "Declarative reverse-proxy routes served by the caddy container.";
@@ -36,6 +49,27 @@ in
               type = types.str;
               description = "Backend address (host:port) this route reverse-proxies to.";
               example = "192.168.100.31:5232";
+            };
+
+            cert = mkOption {
+              type = types.enum [
+                "public"
+                "self"
+                "internal"
+              ];
+              default = "public";
+              description = ''
+                Where this route's certificate comes from:
+
+                - `public`: Let's Encrypt, obtained by lego over DNS-01. Not post-quantum;
+                  Let's Encrypt issues no ML-DSA certificates yet.
+                - `self`: a leaf issued offline by `pki` (pki/README.md), installed under
+                  `selfCertDir`/`<hostname>/`. No automatic renewal.
+                - `internal`: Caddy's own local CA. Its root is P-256 and not configurable.
+
+                Applies to the public domain and, unless overridden, to every WireGuard
+                network's hostname.
+              '';
             };
 
             wireguardNetworks = mkOption {
@@ -64,12 +98,15 @@ in
                       example = "todos.example.com";
                     };
                     cert = mkOption {
-                      type = types.bool;
-                      default = true;
+                      type = types.nullOr (types.enum [
+                        "public"
+                        "self"
+                        "internal"
+                      ]);
+                      default = null;
                       description = ''
-                        Request a real, publicly-trusted cert for this hostname via Caddy's
-                        automatic HTTP-01 ACME. When false, serves this hostname with a
-                        self-signed cert from Caddy's internal CA instead.
+                        Certificate mode for this network's hostname, see the route's
+                        `cert`. Leave unset to inherit the route's mode.
                       '';
                     };
                   };
@@ -429,31 +466,38 @@ in
         respond @public_denied 404
       '';
 
-      selfSignedVirtualHost = hostname: routeName: route: {
-        extraConfig = ''
-          ${bindLine hostname}
-          ${routeExtraConfig route false}
-          ${route.extraConfig}
-          ${reverseProxyBlock routeName route}
+      # One `tls` directive per certificate mode. "public" expects the certificate
+      # files the NixOS caddy module loads from useACMEHost (see
+      # hosts/lux/caddy.nix). "self" loads the leaf issued offline by `pki`.
+      # Both pin TLS 1.3, the only version that carries ML-KEM key exchange.
+      tlsDirective = mode: hostname: {
+        public = ''
+          tls {
+            protocols tls1.3 tls1.3
+          }
+        '';
+        self = ''
+          tls ${cfg.selfCertDir}/${hostname}/cert.pem ${cfg.selfCertDir}/${hostname}/key.pem {
+            protocols tls1.3 tls1.3
+          }
+        '';
+        internal = ''
           tls internal {
             protocols tls1.3 tls1.3
           }
         '';
-      };
+      }.${mode};
 
-      certVirtualHost =
-        hostname: routeName: route: {
-          extraConfig = ''
-            ${bindLine hostname}
-            ${optionalString (elem hostname publicDomains) (publicDenyBlock route)}
-            ${routeExtraConfig route true}
-            ${route.extraConfig}
-            ${reverseProxyBlock routeName route}
-            tls {
-              protocols tls1.3 tls1.3
-            }
-          '';
-        };
+      virtualHost = mode: hostname: routeName: route: {
+        extraConfig = ''
+          ${bindLine hostname}
+          ${optionalString (elem hostname publicDomains) (publicDenyBlock route)}
+          ${routeExtraConfig route (mode != "internal")}
+          ${route.extraConfig}
+          ${reverseProxyBlock routeName route}
+          ${tlsDirective mode hostname}
+        '';
+      };
 
       wgEntries = flatten (
         mapAttrsToList
@@ -470,20 +514,33 @@ in
           cfg.routes
       );
 
-      wgVirtualHostEntries = map
-        (
-          e:
-          nameValuePair e.hostname (
-            if e.cert then certVirtualHost e.hostname e.routeName e.route else selfSignedVirtualHost e.hostname e.routeName e.route
-          )
-        )
-        wgEntries;
-
       publicEntries = mapAttrsToList
         (
-          routeName: route: nameValuePair route.public.domain (certVirtualHost route.public.domain routeName route)
+          routeName: route: {
+            inherit routeName route;
+            hostname = route.public.domain;
+            mode = route.cert;
+          }
         )
         routesPublic;
+
+      # Every hostname this module serves, with the mode it is served with.
+      # A public route with `publicOnWireguard` names the same hostname twice,
+      # on the public address and on the ULA. That is one vhost bound to both,
+      # so the entries are deduplicated by hostname.
+      entries =
+        map
+          (e: {
+            inherit (e) routeName route hostname;
+            mode = if e.cert != null then e.cert else e.route.cert;
+          })
+          wgEntries
+        ++ publicEntries;
+
+      vhosts = listToAttrs (map (e: nameValuePair e.hostname e) entries);
+
+      # one hostname cannot get its certificate two different ways
+      modesPerHostname = groupBy (e: e.hostname) entries;
 
       # The caddy container is reachable over WireGuard on its ULA (mine.guestUla),
       # both this host and the peers resolve the hostnames to it
@@ -511,6 +568,18 @@ in
               message = "mine.services.caddyProxy: routes exposed on WireGuard networks require the caddy container in mine.guestUla.containers.";
             }
           ]
+          ++ (mapAttrsToList
+            (hostname: es: {
+              assertion = length (unique (map (e: e.mode) es)) == 1;
+              message = "mine.services.caddyProxy: ${hostname} is declared with more than one cert mode (${concatStringsSep ", " (unique (map (e: e.mode) es))}).";
+            })
+            modesPerHostname)
+          ++ (mapAttrsToList
+            (routeName: route: {
+              assertion = !(route.public.enable && route.cert == "internal");
+              message = "mine.services.caddyProxy.routes.${routeName}: a public route cannot use Caddy's internal CA (cert = \"internal\").";
+            })
+            cfg.routes)
           ++ (mapAttrsToList
             (routeName: route: {
               assertion = route.public.enable -> route.public.domain != null;
@@ -556,9 +625,12 @@ in
       # assertion -- confirmed live on ignis, which has no caddy routes at all.
       (mkIf (cfg.routes != { }) {
         containers.caddy.config = {
-          services.caddy.virtualHosts = listToAttrs (
-            wgVirtualHostEntries ++ publicEntries
-          );
+          services.caddy.virtualHosts = mapAttrs
+            (hostname: e: virtualHost e.mode hostname e.routeName e.route)
+            vhosts;
+
+          # read by the container's certificate wiring in hosts/lux/caddy.nix
+          mine.caddy.certMode = mapAttrs (_: e: e.mode) vhosts;
 
           services.anubis.instances = mapAttrs
             (
