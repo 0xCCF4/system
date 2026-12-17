@@ -108,7 +108,7 @@ in
         default = true;
         description = ''
           Show a backup tile to the left of the CPU tile while a zrb send job
-          runs. The tile shows the transferred and total stream size in GB,
+          runs. The tile shows the percentage of the transfer that is done,
           read from the running job's journal. A finished run stays for
           successSeconds green, and for failureSeconds red if it was
           transferring data before it failed.
@@ -653,13 +653,10 @@ in
         # TTY, which is the case for a systemd service:
         #   primary: 1.2 GB / 3.4 GB (35%) 120.0 MB/s  ETA 12s
         PROGRESS = re.compile(
-            r"^[^:]+: ([0-9.]+) ([KMGTP]?B) / ([0-9.]+) ([KMGTP]?B) \([0-9]+%\)"
+            r"^[^:]+: [0-9.]+ [KMGTP]?B / [0-9.]+ [KMGTP]?B \(([0-9]+)%\)"
         )
         # one terminal line per remote at the end of the transfer
-        DONE = re.compile(r"^[^:]+: done[^0-9]*([0-9.]+) ([KMGTP]?B) in")
-
-        # zrb prints decimal units, so 1 GB is 10^9 B
-        GIGABYTES = {"TB": 1e3, "GB": 1.0, "MB": 1e-3, "KB": 1e-6, "B": 1e-9}
+        DONE = re.compile(r"^[^:]+: done")
 
         SUCCESS_HOLD = ${toString cfg.backupTile.successSeconds}
         FAILURE_HOLD = ${toString cfg.backupTile.failureSeconds}
@@ -730,16 +727,8 @@ in
             return entries
 
 
-        def gigabytes(value, unit):
-            return float(value) * GIGABYTES.get(unit, 1.0)
-
-
         def progress_text(match):
-            sent = gigabytes(match.group(1), match.group(2))
-            total = gigabytes(match.group(3), match.group(4))
-            if total > 0:
-                return "BUP %.1f/%.1f" % (sent, total)
-            return "BUP %.1f/?" % sent
+            return "BUP %s" % match.group(1)
 
 
         def tooltip(unit, entries):
@@ -814,9 +803,7 @@ in
                         continue
                     done = [entry for entry in entries if DONE.match(entry[1])]
                     if done:
-                        match = DONE.match(done[-1][1])
-                        size = gigabytes(match.group(1), match.group(2))
-                        text = "BUP %.1f/%.1f" % (size, size)
+                        text = "BUP 100"
                     elif progress:
                         text = progress_text(PROGRESS.match(progress[-1][1]))
                     else:
@@ -1439,9 +1426,9 @@ in
               margin: 3px 2px;
           }
 
-          /* backup in progress: Stylix violet, so the tile stands out while a
+          /* backup in progress: the clock color, so the tile stands out while a
              zrb send job runs (it is hidden otherwise) */
-          #custom-backup  { background: #${base0E-hex}; color: #${base00-hex}; }
+          #custom-backup  { background: @blue_1; color: #${base00-hex}; }
           /* finished run: green for a success, red for a failure that had
              started transferring, each for its configured hold time */
           #custom-backup.success  { background: @green_1; color: #${base00-hex}; }
