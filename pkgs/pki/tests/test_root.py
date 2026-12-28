@@ -83,3 +83,48 @@ def test_gencrl_passes_ca_key_as_material_not_a_path(monkeypatch, tmp_path: Path
     assert crl_pem == "CRL-PEM"
     assert captured["ca_key_pem"] == "DECRYPTED-CA-KEY-PEM"
     assert captured["index"] == "INDEX"
+
+
+def test_init_intermediate_never_returns_plaintext_ca_key(monkeypatch, tmp_path: Path):
+    captured = {}
+    monkeypatch.setattr(root_mod.openssl, "genkey", lambda algo: "NEW-INTERMEDIATE-KEY-PEM")
+    monkeypatch.setattr(root_mod.openssl, "make_cert", lambda **kw: captured.update(cert=kw) or "CERT-PEM")
+
+    result = root_mod.init_intermediate(
+        cn="0xCCF4 Client CA",
+        key_algo="rsa4096",
+        days=365,
+        recipients=["age1example"],
+        config="INTERMEDIATE-CONFIG",
+        parent_cert=tmp_path / "root-ca.pem",
+        parent_key_ciphertext=tmp_path / "root-ca-key.age",
+        identity=tmp_path / "identity",
+    )
+
+    assert not hasattr(result, "ca_key_pem")
+    # the ciphertext is the *new* key, never the decrypted parent's
+    assert result.ca_key_ciphertext == b"AGE-CIPHERTEXT[NEW-INTERMEDIATE-KEY-PEM]"
+    assert captured["cert"]["section"] == root_mod.extensions.INTERMEDIATE_SECTION
+    assert captured["cert"]["config"] == "INTERMEDIATE-CONFIG"
+    assert captured["cert"]["ca"] == tmp_path / "root-ca.pem"
+    assert captured["cert"]["ca_key_pem"] == "DECRYPTED-CA-KEY-PEM"
+    assert captured["cert"]["days"] == 365
+
+
+def test_issue_passes_ous_into_the_subject(monkeypatch, tmp_path: Path):
+    captured = {}
+    monkeypatch.setattr(root_mod.openssl, "genkey", lambda algo: "LEAF-KEY")
+    monkeypatch.setattr(root_mod.openssl, "make_cert", lambda **kw: captured.update(kw) or "LEAF-CERT-PEM")
+
+    root_mod.issue(
+        cn="alice",
+        ous=("admins", "vpn"),
+        key_algo="p384",
+        days=90,
+        config="CONFIG",
+        ca=tmp_path / "client-ca.pem",
+        ca_key_ciphertext=tmp_path / "client-ca-key.age",
+        identity=tmp_path / "identity",
+    )
+
+    assert captured["ous"] == ("admins", "vpn")

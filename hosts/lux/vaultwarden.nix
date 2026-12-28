@@ -66,7 +66,7 @@ with lib;
       environment.etc."fail2ban/action.d/vaultwarden-network.conf".text =
         let
           ban = verb: pkgs.writeShellScript "vaultwarden-ban-${verb}" ''
-            network="$(${pkgs.python3}/bin/python3 -c '
+            network="$(${getExe' pkgs.python3 "python3"} -c '
             import ipaddress, sys
             address = ipaddress.ip_address(sys.argv[1])
             nat64 = ipaddress.ip_network("${config.mine.nat64.prefix}")
@@ -76,7 +76,7 @@ with lib;
             prefix = 128 if address in nat64 else 56
             print(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
             ' "$1")"
-            ${pkgs.nftables}/bin/nft ${verb} element inet vaultwarden-ban banned "{ $network }" || true
+            ${getExe pkgs.nftables} ${verb} element inet vaultwarden-ban banned "{ $network }" || true
           '';
         in
         ''

@@ -13,6 +13,11 @@
 , ...
 }:
 with lib;
+let
+  # This user's client certificate on this host (nixos/tls.nix), null when it
+  # has none. `or` also covers a missing osConfig.
+  hostCert = osConfig.mine.tls.clientCert.files.${config.home.username} or null;
+in
 {
   imports = [
     ./persistence.nix
@@ -48,6 +53,31 @@ with lib;
         `miniflux-tokenfile` so the token never appears in the Nix store or in `ps`.
       '';
       example = "/run/agenix/miniflux-api-token";
+    };
+
+    clientCertFile = mkOption {
+      type = nullOr str;
+      default = if hostCert != null then hostCert.chainFile else null;
+      defaultText = literalMD "`osConfig.mine.tls.clientCert.files.<username>.chainFile` when the host holds a certificate for this user, else `null`";
+      description = ''
+        File holding the TLS client certificate that Newsboat sends to Miniflux, as
+        `ssl-client-cert-file`: a PEM file with the leaf certificate first and any
+        intermediate certificates after it. Defaults to this user's certificate
+        on the host (`mine.tls.clientCert`); set null to send none.
+      '';
+      example = "/run/agenix/feeds-client-cert";
+    };
+
+    clientKeyFile = mkOption {
+      type = nullOr str;
+      default = if hostCert != null then hostCert.keyFile else null;
+      defaultText = literalMD "`osConfig.mine.tls.clientCert.files.<username>.keyFile` when the host holds a certificate for this user, else `null`";
+      description = ''
+        File holding the private key of `clientCertFile` (a PEM file), as
+        `ssl-client-key-file`. Null makes libcurl read the key from the certificate file.
+        Defaults to this user's key on the host (`mine.tls.clientCert`).
+      '';
+      example = "/run/agenix/feeds-client-key";
     };
 
     autoFetch = mkOption {
@@ -107,6 +137,8 @@ with lib;
           [ ''urls-source "miniflux"'' ]
           ++ optional (cfg.url != null) "miniflux-url \"${cfg.url}\""
           ++ optional (cfg.tokenFile != null) "miniflux-tokenfile \"${cfg.tokenFile}\""
+          ++ optional (cfg.clientCertFile != null) "ssl-client-cert-file \"${cfg.clientCertFile}\""
+          ++ optional (cfg.clientKeyFile != null) "ssl-client-key-file \"${cfg.clientKeyFile}\""
           ++ [
             # `s` stars the article, `b` also hands it to Miniflux's save integration
             ''miniflux-flag-star "s"''

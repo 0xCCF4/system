@@ -50,3 +50,6 @@ default-theme@mozilla.org
 
 # RFC section numbers that look like IPv4 addresses
 4.1.2.5
+
+# test boundary: the first address past 172.16.0.0/12 (pkgs/pki/tests/test_handoff.py)
+172.32.0.1

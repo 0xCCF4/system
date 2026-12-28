@@ -104,10 +104,10 @@
 
         # Miniflux API key format: 64 hex characters (32 random bytes), as Miniflux generates
         # them itself; also used by hosts/lux/miniflux.nix for the same secrets
-        age.generators.miniflux-api-token = { pkgs, ... }: "${pkgs.openssl}/bin/openssl rand -hex 32";
+        age.generators.miniflux-api-token = { pkgs, ... }: "${getExe pkgs.openssl} rand -hex 32";
 
         # Vota's Admin Token format: `vta_` + 43 base64url characters.
         age.generators.vota-admin-token = { pkgs, ... }:
-          "printf 'vta_%s' \"$(${pkgs.openssl}/bin/openssl rand 32 | ${pkgs.coreutils}/bin/basenc --base64url | ${pkgs.coreutils}/bin/tr -d '=\\n')\"";
+          "printf 'vta_%s' \"$(${getExe pkgs.openssl} rand 32 | ${getExe' pkgs.coreutils "basenc"} --base64url | ${getExe' pkgs.coreutils "tr"} -d '=\\n')\"";
       };
 }

@@ -31,14 +31,24 @@ KEY_ALGOS: dict[str, list[str]] = {
 _PIPE_LIMIT = 60_000
 
 
-def _run(args: list[str], *, secrets: dict[str, str] | None = None) -> str:
+def _run(
+    args: list[str],
+    *,
+    secrets: dict[str, str | bytes] | None = None,
+    binary: bool = False,
+) -> str | bytes:
     """Run `openssl <args>`. An argument that is exactly `{name}` is replaced
-    by a `/dev/fd/N` path whose pipe carries `secrets[name]`."""
+    by a `/dev/fd/N` path whose pipe carries `secrets[name]`; an argument that
+    is exactly `file:{name}` becomes `file:/dev/fd/N`, which is how openssl's
+    `-passin`/`-passout` read a password without it ever appearing in argv.
+
+    Returns stdout as text, or as raw bytes with `binary=True` (a DER or
+    PKCS#12 blob would not survive a text decode)."""
     readers: list[int] = []
     substitutions: dict[str, str] = {}
     try:
         for name, data in (secrets or {}).items():
-            payload = data.encode()
+            payload = data if isinstance(data, bytes) else data.encode()
             if len(payload) > _PIPE_LIMIT:
                 raise ValueError(f"secret {name!r} is too large for a pipe")
             r, w = os.pipe()
@@ -46,18 +56,22 @@ def _run(args: list[str], *, secrets: dict[str, str] | None = None) -> str:
             with os.fdopen(w, "wb") as writer:
                 writer.write(payload)
             substitutions["{" + name + "}"] = f"/dev/fd/{r}"
+            substitutions["file:{" + name + "}"] = f"file:/dev/fd/{r}"
         # whole-argument match only, so a CN containing braces is left alone
         argv = ["openssl", *(substitutions.get(a, a) for a in args)]
         result = subprocess.run(
             argv,
             pass_fds=readers,
             capture_output=True,
-            text=True,
             check=True,
             # never read a system/user openssl.cnf: only the config we pass counts
             env={**os.environ, "OPENSSL_CONF": "/dev/null"},
         )
-        return result.stdout
+        return result.stdout if binary else result.stdout.decode()
+    except subprocess.CalledProcessError as exc:
+        # keep error messages readable for cli.main, which prints .stderr
+        exc.stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+        raise
     finally:
         for r in readers:
             os.close(r)
@@ -77,12 +91,14 @@ def make_cert(
     serial: int,
     config: str,
     section: str,
+    ous: tuple[str, ...] = (),
     ca: Path | None = None,
     ca_key_pem: str | None = None,
 ) -> str:
     """Create a certificate for `key_pem`: self-signed when `ca` is None,
     otherwise signed by `ca`/`ca_key_pem`. `config` is an openssl config
-    whose `[section]` holds the X.509v3 extensions (see extensions.py)."""
+    whose `[section]` holds the X.509v3 extensions (see extensions.py).
+    `ous` are the subject's OU values, in order (group names)."""
     if (ca is None) != (ca_key_pem is None):
         raise ValueError("ca and ca_key_pem go together")
     secrets = {"key": key_pem}
@@ -93,7 +109,7 @@ def make_cert(
             "req", "-x509", "-new",
             "-config", str(config_path), "-extensions", section,
             "-key", "{key}",
-            "-subj", "/CN=" + _escape_dn(cn),
+            "-subj", _subject(cn, ous),
             "-days", str(days),
             "-set_serial", hex(serial),
         ]
@@ -132,6 +148,39 @@ def gencrl(*, ca: Path, ca_key_pem: str, index: str, crl_number: int, days: int)
             ],
             secrets={"ca_key": ca_key_pem},
         )
+
+
+# `-legacy` would need OpenSSL's legacy provider (RC2-40). 3DES with a SHA-1
+# MAC is the older format every PKCS#12 importer still takes, and it lives in
+# the default provider.
+_PKCS12_LEGACY_ARGS = ["-certpbe", "PBE-SHA1-3DES", "-keypbe", "PBE-SHA1-3DES", "-macalg", "sha1"]
+
+
+def pkcs12(*, key_pem: str, chain_pem: str, friendly_name: str, password: str, legacy: bool = False) -> bytes:
+    """Bundle `key_pem` and `chain_pem` (the leaf first, then its issuer) into
+    a PKCS#12 file and return its bytes.
+
+    openssl pairs the certificate matching the key as the end entity and
+    stores the others as its chain. The key and the chain go through two
+    separate pipes (`-inkey`, `-in`): given one file holding both, `pkcs12`
+    opens it twice, once for the key and once for the certificates, and a
+    pipe can only be read once. A non-empty `password` goes through a third
+    pipe (`-passout file:`), never argv; an empty one produces a bundle with
+    an empty password, which `pk12util -W ""` imports.
+
+    The default output is OpenSSL 3's AES-256-CBC with PBKDF2 and a
+    SHA-256 MAC. `legacy=True` switches to 3DES with a SHA-1 MAC for
+    importers that reject that, such as older Android releases."""
+    args = ["pkcs12", "-export", "-inkey", "{key}", "-in", "{chain}", "-name", friendly_name]
+    secrets: dict[str, str | bytes] = {"key": key_pem, "chain": chain_pem}
+    if password:
+        args += ["-passout", "file:{password}"]
+        secrets["password"] = password + "\n"
+    else:
+        args += ["-passout", "pass:"]
+    if legacy:
+        args += _PKCS12_LEGACY_ARGS
+    return _run(args, secrets=secrets, binary=True)
 
 
 def crl_next_update(crl: Path) -> str:
@@ -192,6 +241,11 @@ def _iso(openssl_date: str) -> str:
     """"2029-12-02 20:42:28Z" (`-dateopt iso_8601`) -> "2029-12-02T20:42:28Z"."""
     dt = datetime.strptime(openssl_date.strip(), "%Y-%m-%d %H:%M:%SZ").replace(tzinfo=timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _subject(cn: str, ous: tuple[str, ...]) -> str:
+    """/CN=<cn>/OU=<g1>/OU=<g2>... -- openssl's `-subj` syntax, OUs in order."""
+    return "".join(["/CN=" + _escape_dn(cn), *("/OU=" + _escape_dn(ou) for ou in ous)])
 
 
 def _escape_dn(value: str) -> str:

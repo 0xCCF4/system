@@ -22,6 +22,29 @@ in
       '';
     };
 
+    clientCaFiles = mkOption {
+      type = types.listOf types.path;
+      default = filter builtins.pathExists [ ../pki/root-ca.pem ../pki/client-ca.pem ];
+      defaultText = literalExpression ''[ ../pki/root-ca.pem ../pki/client-ca.pem ]'';
+      description = ''
+        CA files that verify TLS client certificates for
+        `routes.<name>.clientCert`. Each file is published inside the caddy
+        container as `/etc/caddy/pki/<basename>` and listed in the
+        `client_auth` trust pool. The default is the ML-DSA-87 root in
+        `pki/root-ca.pem` plus the client intermediate `pki/client-ca.pem`,
+        each when it exists.
+
+        The intermediate is in the pool because the pool's subjects become the
+        acceptable CA names of the CertificateRequest, and clients choose a
+        certificate by them. With the root alone, Vanadium on Android sent no
+        certificate ("client didn't provide a certificate"), apparently because
+        its picker matches the names against the leaf's issuer, the
+        intermediate. The intermediate carries `pathlen:0` and EKU `clientAuth`, so as an
+        anchor it admits client leaves and nothing else.
+      '';
+      example = literalExpression ''[ ../pki/root-ca.pem ]'';
+    };
+
     selfCertDir = mkOption {
       type = types.str;
       default = "/var/lib/caddy/pki";
@@ -149,6 +172,76 @@ in
                 Extra Caddyfile directives for every vhost of this route, before the
                 route's own reverse proxy (e.g. a path-matched `reverse_proxy` to another upstream).
               '';
+            };
+
+            clientCert = {
+              enable = mkEnableOption "TLS client-certificate authentication for this route's listeners";
+
+              onlyPaths = mkOption {
+                type = types.listOf types.str;
+                default = [ ];
+                example = [ "/admin" "/admin/*" ];
+                description = ''
+                  When empty, every listener the route uses requires a valid
+                  client certificate (`require_and_verify`). When non-empty, a
+                  certificate is only verified if one is offered
+                  (`verify_if_given`) and requests to these Caddy path patterns
+                  are answered with 403 when no certificate was presented. The
+                  rest of the vhost stays reachable without a certificate.
+                '';
+              };
+
+              optional = mkOption {
+                type = types.bool;
+                default = false;
+                description = ''
+                  Ask for a certificate without demanding one, and without gating
+                  any path (`verify_if_given`). Only meaningful when `onlyPaths` is
+                  empty, which otherwise means "require". Use it when the
+                  certificate's presence alone is the point, for example because
+                  `forward` hands the fingerprint to an upstream that decides what
+                  to do with it, while clients without a certificate must still
+                  reach the vhost.
+                '';
+              };
+
+              listeners = mkOption {
+                type = types.enum [
+                  "both"
+                  "public"
+                  "ula"
+                ];
+                default = "both";
+                description = ''
+                  Which listeners ask for a client certificate. `both` keeps one
+                  site block per hostname. `public` or `ula` means the other
+                  listener gets no client auth at all, which needs two site
+                  blocks for one hostname (one per bind address).
+                '';
+              };
+
+              groups = mkOption {
+                type = types.listOf types.str;
+                default = [ ];
+                example = [ "admin" ];
+                description = ''
+                  Organizational Unit names allowed to pass. A valid certificate
+                  of any group passes the TLS handshake, so this is an HTTP-level
+                  check: one expression matcher per hostname rejects requests
+                  whose client-certificate subject contains none of the OUs.
+                '';
+              };
+
+              forward = mkOption {
+                type = types.bool;
+                default = false;
+                description = ''
+                  Add `X-Client-Cert-Fp` to the upstream request
+                  (`{http.request.tls.client.fingerprint}`). Inbound copies of
+                  both header spellings are deleted first. Emitted by the module,
+                  because `header_up` belongs to the reverse proxy directive.
+                '';
+              };
             };
 
             blockCrawlers = {
@@ -351,6 +444,9 @@ in
   config =
     let
       cfg = config.mine.services.caddyProxy;
+
+      # where each trusted CA file is published inside the container
+      caFilePaths = map (file: "/etc/caddy/pki/${baseNameOf (toString file)}") cfg.clientCaFiles;
       routesPublic = filterAttrs (_: route: route.public.enable) cfg.routes;
       anubisRoutes = filterAttrs (_: route: route.anubis.enable) cfg.routes;
 
@@ -377,11 +473,23 @@ in
       # Client addresses that skip Anubis completely
       anubisSkipNetworks = [ "fc00::/7" ];
 
+      # A reverse_proxy to `upstream`, optionally scoped by a named matcher and,
+      # for `clientCert.forward`, with the client certificate fingerprint added
+      # to the request. `header_up` belongs to the proxy directive, which is why
+      # the module emits it and `route.extraConfig` cannot.
+      proxyDirective = clientAuth: matcher: upstream:
+        let
+          matcherPrefix = optionalString (matcher != "") "${matcher} ";
+        in
+        if clientAuth != null && clientAuth.forward
+        then "reverse_proxy ${matcherPrefix}${upstream} {\n  header_up X-Client-Cert-Fp {http.request.tls.client.fingerprint}\n}"
+        else "reverse_proxy ${matcherPrefix}${upstream}";
+
       # Comes first in every Anubis site block, so the first matching
       # reverse_proxy handles the request.
-      anubisSkipBlock = route: ''
+      anubisSkipBlock = route: clientAuth: ''
         @anubis_skip client_ip ${concatStringsSep " " anubisSkipNetworks}
-        reverse_proxy @anubis_skip ${route.upstream}
+        ${proxyDirective clientAuth "@anubis_skip" route.upstream}
       '';
 
       # When bypassPaths is set, matching requests skip Anubis entirely and go
@@ -393,28 +501,28 @@ in
       # Anubis's own /.within.website/* challenge pages, assets and
       # pass-challenge API. No challenge can be solved without those.
       # Everything else goes straight to the real upstream.
-      reverseProxyBlock = routeName: route:
+      reverseProxyBlock = routeName: route: clientAuth:
         if route.anubis.enable && route.anubis.onlyPaths != [ ]
         then ''
-          ${anubisSkipBlock route}
+          ${anubisSkipBlock route clientAuth}
           @anubis_only path /.within.website/* ${concatStringsSep " " route.anubis.onlyPaths}
-          reverse_proxy @anubis_only ${routeUpstream routeName route}
-          reverse_proxy ${route.upstream}
+          ${proxyDirective clientAuth "@anubis_only" (routeUpstream routeName route)}
+          ${proxyDirective clientAuth "" route.upstream}
         ''
         else if route.anubis.enable && route.anubis.bypassPaths != [ ]
         then ''
-          ${anubisSkipBlock route}
+          ${anubisSkipBlock route clientAuth}
           @anubis_bypass path ${concatStringsSep " " route.anubis.bypassPaths}
-          reverse_proxy @anubis_bypass ${route.upstream}
-          reverse_proxy ${routeUpstream routeName route}
+          ${proxyDirective clientAuth "@anubis_bypass" route.upstream}
+          ${proxyDirective clientAuth "" (routeUpstream routeName route)}
         ''
         else if route.anubis.enable
         then ''
-          ${anubisSkipBlock route}
-          reverse_proxy ${routeUpstream routeName route}
+          ${anubisSkipBlock route clientAuth}
+          ${proxyDirective clientAuth "" (routeUpstream routeName route)}
         ''
         else ''
-          reverse_proxy ${route.upstream}
+          ${proxyDirective clientAuth "" route.upstream}
         '';
 
       routeExtraConfig =
@@ -466,36 +574,71 @@ in
         respond @public_denied 404
       '';
 
+      groupExpression = clientAuth:
+        concatMapStringsSep " || "
+          (group: ''{http.request.tls.client.subject}.contains("OU=${group}")'')
+          clientAuth.groups;
+
+      # The `verify_if_given` policy accepts requests that present no
+      # certificate, so the protected paths need a gate. The fingerprint
+      # placeholder is empty without a certificate. A certificate of any group
+      # passes the handshake, so the group check runs at HTTP level.
+      clientCertGate = clientAuth:
+        optionalString (clientAuth.onlyPaths != [ ]) ''
+          @client_cert_missing {
+            path ${concatStringsSep " " clientAuth.onlyPaths}
+            expression {http.request.tls.client.fingerprint} == ""
+          }
+          respond @client_cert_missing 403
+        ''
+        + optionalString (clientAuth.groups != [ ]) ''
+          @client_cert_group {
+            ${optionalString (clientAuth.onlyPaths != [ ]) "path ${concatStringsSep " " clientAuth.onlyPaths}"}
+            expression !(${groupExpression clientAuth})
+          }
+          respond @client_cert_group 403
+        '';
+
+      # Prosody turns `-` into `_` in request-header keys, so both spellings
+      # arrive as the same header upstream. Delete an inbound copy before the
+      # proxy. If the fingerprint placeholder is empty, a client cannot smuggle
+      # its own value.
+      clientCertForward = ''
+        request_header -X-Client-Cert-Fp
+        request_header -X_Client_Cert_Fp
+      '';
+
       # One `tls` directive per certificate mode. "public" expects the certificate
       # files the NixOS caddy module loads from useACMEHost (see
       # hosts/lux/caddy.nix). "self" loads the leaf issued offline by `pki`.
       # Both pin TLS 1.3, the only version that carries ML-KEM key exchange.
-      tlsDirective = mode: hostname: {
-        public = ''
-          tls {
-            protocols tls1.3 tls1.3
-          }
-        '';
-        self = ''
-          tls ${cfg.selfCertDir}/${hostname}/cert.pem ${cfg.selfCertDir}/${hostname}/key.pem {
-            protocols tls1.3 tls1.3
-          }
-        '';
-        internal = ''
-          tls internal {
-            protocols tls1.3 tls1.3
-          }
-        '';
-      }.${mode};
+      # `client_auth` sits in the same block: the NixOS module's `tls <cert> <key>`
+      # line and this block merge into one connection policy.
+      tlsDirective = mode: hostname: clientAuth:
+        let
+          header = {
+            public = "tls {";
+            self = "tls ${cfg.selfCertDir}/${hostname}/cert.pem ${cfg.selfCertDir}/${hostname}/key.pem {";
+            internal = "tls internal {";
+          }.${mode};
+          authBlock = optionalString (clientAuth != null) (
+            "  client_auth {\n"
+            + "    mode ${clientAuth.mode}\n"
+            + "    trust_pool file ${concatStringsSep " " caFilePaths}\n"
+            + "  }\n"
+          );
+        in
+        header + "\n  protocols tls1.3 tls1.3\n" + authBlock + "}\n";
 
-      virtualHost = mode: hostname: routeName: route: {
+      virtualHost = mode: hostname: routeName: route: bind: clientAuth: {
+        hostName = hostname;
         extraConfig = ''
-          ${bindLine hostname}
-          ${optionalString (elem hostname publicDomains) (publicDenyBlock route)}
+          ${bind}
+          ${optionalString (elem hostname publicDomains) (publicDenyBlock route)}${if clientAuth == null then "" else clientCertGate clientAuth + optionalString clientAuth.forward clientCertForward}
           ${routeExtraConfig route (mode != "internal")}
           ${route.extraConfig}
-          ${reverseProxyBlock routeName route}
-          ${tlsDirective mode hostname}
+          ${reverseProxyBlock routeName route clientAuth}
+          ${tlsDirective mode hostname clientAuth}
         '';
       };
 
@@ -537,7 +680,65 @@ in
           wgEntries
         ++ publicEntries;
 
-      vhosts = listToAttrs (map (e: nameValuePair e.hostname e) entries);
+      # A hostname is served on the public address, the WireGuard ULA, or both.
+      listenerClasses = hostname:
+        optional (elem hostname publicDomains) "public"
+        ++ optional (elem hostname wgHostnames) "ula";
+
+      bindAddresses = hostname: listenerClass:
+        if listenerClass == "public"
+        then optional (elem hostname publicDomains) caddyPublicAddress
+        else optional (elem hostname wgHostnames) caddyUla;
+
+      bindLineFor = hostname: listenerClass:
+        "bind ${concatMapStringsSep " " (address: "[${address}]") (bindAddresses hostname listenerClass)}";
+
+      # The client-auth state of a route on one listener class.
+      clientAuthOn = route: listenerClass:
+        let
+          cc = route.clientCert;
+        in
+        if !cc.enable || !(cc.listeners == "both" || cc.listeners == listenerClass)
+        then null
+        else {
+          mode =
+            if cc.onlyPaths == [ ] && !cc.optional then "require_and_verify" else "verify_if_given";
+          inherit (cc) onlyPaths groups forward optional;
+        };
+
+      # One site block per hostname. When its listener classes disagree about
+      # client auth, one block per class, each bound to its own addresses. Caddy
+      # accepts two blocks for the same hostname with different binds. Each
+      # block gets its own TLS policy. The public block keeps the plain hostname
+      # key. The ULA block gets `<hostname>~ula`, and hosts/lux/caddy.nix reads
+      # that suffix back for the access log name.
+      vhostsFor = hostname: es:
+        let
+          e = last es;
+          states = map (listenerClass: {
+            inherit listenerClass;
+            clientAuth = clientAuthOn e.route listenerClass;
+          }) (listenerClasses hostname);
+          allAgree = length (unique (map (s: s.clientAuth == null) states)) == 1;
+        in
+        if allAgree
+        then [ (nameValuePair hostname {
+          inherit e;
+          bind = bindLine hostname;
+          clientAuth = (head states).clientAuth;
+        }) ]
+        else map (s: nameValuePair (
+          # Keep the plain hostname for the public block, so host files that
+          # augment `virtualHosts.<hostname>` still reach it. Only the ULA block
+          # needs a distinct key.
+          if s.listenerClass == "public" then hostname else "${hostname}~${s.listenerClass}"
+        ) {
+          inherit e;
+          bind = bindLineFor hostname s.listenerClass;
+          inherit (s) clientAuth;
+        }) states;
+
+      vhosts = listToAttrs (flatten (mapAttrsToList vhostsFor (groupBy (e: e.hostname) entries)));
 
       # one hostname cannot get its certificate two different ways
       modesPerHostname = groupBy (e: e.hostname) entries;
@@ -608,7 +809,31 @@ in
               assertion = route.matrixWellKnownClient.enable -> route.matrixWellKnownClient.content != null;
               message = "mine.services.caddyProxy.routes.${routeName}: matrixWellKnownClient.content must be set when matrixWellKnownClient.enable is true.";
             })
-            cfg.routes);
+            cfg.routes)
+          ++ (mapAttrsToList
+            (routeName: route: {
+              assertion = !route.clientCert.enable || cfg.clientCaFiles != [ ];
+              message = "mine.services.caddyProxy.routes.${routeName}: clientCert.enable needs at least one file in mine.services.caddyProxy.clientCaFiles, or caddy would refuse to start.";
+            })
+            cfg.routes)
+          ++ (mapAttrsToList
+            (routeName: route: {
+              assertion = !(route.clientCert.optional && route.clientCert.onlyPaths == [ ] && !route.clientCert.forward);
+              message = "mine.services.caddyProxy.routes.${routeName}: clientCert.optional without onlyPaths and without forward asks for a certificate that nothing uses. Set forward, onlyPaths, or drop optional.";
+            })
+            cfg.routes)
+          ++ (mapAttrsToList
+            (routeName: route: {
+              assertion = !(route.clientCert.optional && route.clientCert.onlyPaths == [ ] && route.clientCert.groups != [ ]);
+              message = "mine.services.caddyProxy.routes.${routeName}: clientCert.optional with groups but no onlyPaths would reject every request without a certificate. Use onlyPaths to scope the group check.";
+            })
+            cfg.routes)
+          ++ [
+            {
+              assertion = length (unique (map (file: baseNameOf (toString file)) cfg.clientCaFiles)) == length cfg.clientCaFiles;
+              message = "mine.services.caddyProxy.clientCaFiles: file basenames must be unique, they become the names under /etc/caddy/pki inside the container.";
+            }
+          ];
 
         mine.dns.hosts = dnsHostsOverrides;
         noxa.wireguard.interfaces = wgPeerDnsEntries;
@@ -625,12 +850,17 @@ in
       # assertion -- confirmed live on ignis, which has no caddy routes at all.
       (mkIf (cfg.routes != { }) {
         containers.caddy.config = {
+          # the client-auth trust pool has to exist inside the container
+          environment.etc = listToAttrs (map
+            (file: nameValuePair "caddy/pki/${baseNameOf (toString file)}" { source = file; })
+            cfg.clientCaFiles);
+
           services.caddy.virtualHosts = mapAttrs
-            (hostname: e: virtualHost e.mode hostname e.routeName e.route)
+            (name: v: virtualHost v.e.mode v.e.hostname v.e.routeName v.e.route v.bind v.clientAuth)
             vhosts;
 
           # read by the container's certificate wiring in hosts/lux/caddy.nix
-          mine.caddy.certMode = mapAttrs (_: e: e.mode) vhosts;
+          mine.caddy.certMode = listToAttrs (map (e: nameValuePair e.hostname e.mode) entries);
 
           services.anubis.instances = mapAttrs
             (

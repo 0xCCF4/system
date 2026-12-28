@@ -22,6 +22,11 @@ with lib;
           enable = true;
           domain = "todos.${domain}";
         };
+        # TODO: temporarily off because Tasks.org's built-in CalDAV account cannot
+        # present a client certificate (https://github.com/tasks/tasks/issues/3095;
+        # draft comment in docs/issues/tasks-org-client-certificates.md).
+        # Re-enable once Tasks.org supports it (or Tasks.org syncs via DAVx5).
+        clientCert.enable = false;
       };
 
       containers.radicale = {

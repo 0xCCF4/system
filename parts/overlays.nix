@@ -7,18 +7,37 @@
     (withSystem system ({ config, ... }: config.packages))
     // {
       timetrax = inputs.timetrax.packages.${system}.default;
-      # cargoSetupHook sets ZSTD_SYS_USE_PKG_CONFIG, but frostx's own package
-      # has neither zstd nor pkg-config, so its build script panics.
-      frostx = inputs.frostx.packages.${system}.default.overrideAttrs (old: {
-        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ final.pkg-config ];
-        buildInputs = (old.buildInputs or [ ]) ++ [ final.zstd ];
-      });
+      frostx = inputs.frostx.packages.${system}.default;
       vota = inputs.vota.packages.${system}.default;
       zrb = inputs.zrb.packages.${system}.default;
 
       # box bundles claude-code, which is unfree. It is built here and not in perSystem
       # so that this pkgs decides: a host admits claude-code through mine.unfree.allowList.
       box = final.callPackage ../pkgs/box { };
+
+      # devenv builds cachix's Nix 2.35 fork on top of nixComponents_git, which
+      # nixpkgs 08188e7 switched to libgit2 2.0.0. Nix 2.35 still calls the
+      # removed git_status_foreach_ext/GIT_STATUS_OPT_*, so nix-fetchers fails
+      # to compile. Give only devenv's scope the 1.x libgit2 back. Drop this
+      # once devenv moves to a Nix that builds against libgit2 2.
+      devenv = prev.devenv.override {
+        nixVersions = prev.nixVersions // {
+          nixComponents_git = prev.nixVersions.nixComponents_git.overrideScope (_: _: {
+            libgit2 = final.libgit2;
+          });
+        };
+      };
+
+      # The v0.1.1 tag of npm-lockfile-fix still declares version 0.1.0 in
+      # setup.py, and pythonMetadataCheckPhase rejects that mismatch. drawio
+      # needs this package to build. nixpkgs master carries the same patch;
+      # drop this override once the nixpkgs input includes it.
+      npm-lockfile-fix = prev.npm-lockfile-fix.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          substituteInPlace setup.py \
+            --replace-fail 'version="0.1.0"' 'version="${old.version}"'
+        '';
+      });
 
       waybar = prev.waybar.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [
@@ -34,6 +53,11 @@
         ];
       });
 
+      # ssl-client-cert-file and ssl-client-key-file, see home/rss.nix
+      newsboat = prev.newsboat.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/newsboat-client-cert.patch ];
+      });
+
       todoman = prev.todoman.overrideAttrs (old: {
         # `todo list --sort deadline`: overdue, today, upcoming, undated;
         # each by priority then due (same grouping as the waybar todo tooltip).
@@ -44,6 +68,20 @@
         preInstallSphinx = ''
           rm -rf .sphinx/man/man/_static/
         '';
+      });
+
+      # nixpkgs 08188e7 ships flit-core 4.2.0. hid-parser's pyproject still
+      # requires flit_core<4, so its wheel build stops with "Unmet dependen-
+      # cies" and takes solaar (programs.solaar) down with it. The upper bound
+      # is stale: flit 4 keeps the API. Remove the overlay once upstream fixes
+      # hid-parser. The --replace-fail below breaks the build loudly until then.
+      python3Packages = prev.python3Packages.overrideScope (_pyFinal: pyPrev: {
+        hid-parser = pyPrev.hid-parser.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace pyproject.toml \
+              --replace-fail "flit_core >=3.2,<4" "flit_core >=3.2"
+          '';
+        });
       });
 
       # See the assertions in nixos/hyprland.nix for why this is safe only

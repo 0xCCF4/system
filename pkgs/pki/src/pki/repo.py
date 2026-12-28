@@ -10,12 +10,21 @@ with no clear message pointing at the real cause.
 
 Every function here is resolved lazily (called only when actually
 needed), not at import time.
+
+Every path helper takes the CA role it belongs to (see ca.py) and defaults
+to the root, so all the pre-intermediate call sites keep their meaning. The
+root keeps the *flat* private layout it has always had
+(`issued-certs.json`, `root-ca-key.age`, `issued/`); every other role gets
+its own subdirectory named after it, which is what keeps an old root ledger
+readable instead of silently orphaning it.
 """
 
 from __future__ import annotations
 
 import functools
 from pathlib import Path
+
+from . import ca as ca_mod
 
 
 class RepoRootNotFoundError(RuntimeError):
@@ -43,16 +52,16 @@ def pki_dir() -> Path:
     return root() / "pki"
 
 
-def ca_cert() -> Path:
-    return pki_dir() / "root-ca.pem"
+def ca_cert(ca: str = ca_mod.ROOT) -> Path:
+    return pki_dir() / ca_mod.cert_name(ca)
 
 
 def ca_config() -> Path:
     return pki_dir() / "ca-config.json"
 
 
-def crl() -> Path:
-    return pki_dir() / "crl.pem"
+def crl(ca: str = ca_mod.ROOT) -> Path:
+    return pki_dir() / ca_mod.crl_name(ca)
 
 
 # Outside noxa's host-rekey system entirely (see pki/README.md's key
@@ -62,20 +71,64 @@ def external_private_pki() -> Path:
     return root() / "external" / "private" / "secrets" / "pki"
 
 
-def ca_key_ciphertext() -> Path:
-    return external_private_pki() / "root-ca-key.age"
+def ca_dir(ca: str = ca_mod.ROOT) -> Path:
+    """The private directory holding one CA's key, ledger and issued certs.
+    The root's is the flat directory itself (historical layout)."""
+    ca_mod.check(ca)
+    if ca == ca_mod.ROOT:
+        return external_private_pki()
+    return external_private_pki() / ca
 
 
-def issued_certs_ledger() -> Path:
+def ca_key_ciphertext(ca: str = ca_mod.ROOT) -> Path:
+    return ca_dir(ca) / f"{ca}-ca-key.age"
+
+
+def issued_certs_ledger(ca: str = ca_mod.ROOT) -> Path:
     # Private, not public `pki/` -- CN/SANs/full cert PEMs for every
     # issued cert reveal internal hostnames/topology, so this lives next
-    # to the CA key in the private submodule instead.
-    return external_private_pki() / "issued-certs.json"
+    # to the CA key in the private submodule instead. One ledger per
+    # issuer: which CA signed a cert is what a CRL has to be built from.
+    return ca_dir(ca) / "issued-certs.json"
 
 
-def issued_cert(name: str) -> Path:
+def issued_cert(name: str, ca: str = ca_mod.ROOT) -> Path:
     # Same reasoning as issued_certs_ledger() above -- the individual
     # cert PEMs are exactly as revealing as the ledger that already
     # duplicates their content, so they live in the same place.
-    return external_private_pki() / "issued" / f"{name}.pem"
+    return ca_dir(ca) / "issued" / f"{name}.pem"
 
+
+def issued_chain(name: str, ca: str = ca_mod.ROOT) -> Path:
+    """The leaf followed by its issuer's certificate -- one file to hand to
+    a TLS peer, which then needs no AIA fetch. For the root's leaves this is
+    exactly the leaf + root-ca.pem pair pki/README.md already tells you to
+    concatenate into a vhost's cert.pem."""
+    return ca_dir(ca) / "issued" / f"{name}-chain.pem"
+
+
+def issued_generation(name: str, serial_hex: str, ca: str = ca_mod.ROOT) -> Path:
+    """The public certificate of one generation under `name`, named by its
+    lowercase hex serial. Kept after a renewal, so the older certificate can
+    still be inspected or installed without reading the JSON ledger. Private
+    keys are never kept per generation."""
+    return ca_dir(ca) / "issued" / name / f"{serial_hex}.pem"
+
+
+
+def host_secrets(host: str) -> Path:
+    """A host's agenix source secrets in the private submodule,
+    `external/private/secrets/host/<host>/`. Each noxa module gets a
+    subdirectory there, see host_secret()."""
+    if not host or "/" in host or host.startswith("."):
+        raise ValueError(f"invalid host name {host!r}")
+    return root() / "external" / "private" / "secrets" / "host" / host
+
+
+def host_secret(host: str, ident: str, module: str = "mine.tls") -> Path:
+    """The age file of one host secret: `<host_secrets>/<module>/<ident>.age`,
+    where noxa maps the module's dots to dashes in the directory name
+    (`mine.tls` -> `mine-tls`). These files are encrypted to the master
+    identity, not the host: `agenix rekey` re-encrypts them for the host
+    into `secrets/rekeyed/`."""
+    return host_secrets(host) / module.replace(".", "-") / f"{ident}.age"

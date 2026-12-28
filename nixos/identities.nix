@@ -77,10 +77,10 @@ in
         if ! [ -s ${escapeShellArg cfg.ageKey} ]; then
           echo '[identities] generating the age host identity'
           install -d -m 0755 -o 0 -g 0 "$(dirname ${escapeShellArg cfg.ageKey})"
-          (umask 0377 && ${pkgs.age}/bin/age-keygen -pq -o ${escapeShellArg "${cfg.ageKey}.tmp"} 2>/dev/null) \
+          (umask 0377 && ${getExe' pkgs.age "age-keygen"} -pq -o ${escapeShellArg "${cfg.ageKey}.tmp"} 2>/dev/null) \
             && mv ${escapeShellArg "${cfg.ageKey}.tmp"} ${escapeShellArg cfg.ageKey}
         fi
-        ${pkgs.age}/bin/age-keygen -y ${escapeShellArg cfg.ageKey} \
+        ${getExe' pkgs.age "age-keygen"} -y ${escapeShellArg cfg.ageKey} \
           | install -m 0444 /dev/stdin ${escapeShellArg "${cfg.ageKey}.pub"}
       '';
     };
@@ -92,7 +92,7 @@ in
       (fileLine cfg.sshPubkeyFile);
 
     # rage (agenix' default) can't read `age-keygen -pq` identities, age >= 1.3 can
-    age.ageBin = "${pkgs.age}/bin/age";
+    age.ageBin = getExe pkgs.age;
     age.identityPaths = mkForce [ cfg.ageKey ];
 
     # --- SSH ---------------------------------------------------------------------------------

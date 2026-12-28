@@ -78,7 +78,7 @@ in
         # file (e.g. /etc/qemu/qemu-ga.conf) can add commands back
         environment.QGA_CONF = "${pkgs.writeText "qemu-ga.conf" ""}";
         serviceConfig.ExecStart = mkForce (concatStringsSep " " [
-          "${config.services.qemuGuest.package}/bin/qemu-ga"
+          (getExe' config.services.qemuGuest.package "qemu-ga")
           "--statedir /run/qemu-ga"
           "--allow-rpcs=${concatStringsSep "," allow}"
           "--block-rpcs=${concatStringsSep "," block}"

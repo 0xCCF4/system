@@ -17,12 +17,14 @@ let
   pavucontrol = "${getExe pkgs.pavucontrol}";
   pactl = "${getExe' pkgs.pulseaudio "pactl"}";
   setsid = "${getExe' pkgs.util-linux "setsid"}";
-  hyprctl = "${
-    if config.wayland.windowManager.hyprland.package != null then
-      config.wayland.windowManager.hyprland.package
-    else
-      osConfig.programs.hyprland.package
-  }/bin/hyprctl";
+  hyprctl = getExe'
+    (
+      if config.wayland.windowManager.hyprland.package != null then
+        config.wayland.windowManager.hyprland.package
+      else
+        osConfig.programs.hyprland.package
+    )
+    "hyprctl";
 
   systemdBin = "${pkgs.systemd}/bin";
 
@@ -288,7 +290,7 @@ in
 
         filterDefault "$(${hyprctl} submap | tr -d '\n\r')"
 
-        ${pkgs.socat}/bin/socat -U - UNIX-CONNECT:$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock | while read -r line; do handle "$line"; done
+        ${getExe pkgs.socat} -U - UNIX-CONNECT:$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock | while read -r line; do handle "$line"; done
       '';
 
       workspaces = {
@@ -313,44 +315,79 @@ in
 
       todoScript = pkgs.writeShellScriptBin "todo-status" ''
         ${getExe config.programs.todoman.package} --porcelain list ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.todoLists} | ${getExe pkgs.jq} -c '
-          # Marker in the strictly monospaced Nerd Font variant, so glyph and
-          # blank (no priority) are the same width and summaries line up.
-          # Same glyphs as `todo list` (codicons triangle-up, circle-filled,
-          # triangle-down); see parts/patches/todoman-sort-deadline.patch.
-          def mono(s): "<span font_family=\"FiraCode Nerd Font Mono\"\(s)</span> ";
-          def priority_marker:
-            if .priority == 0 then
-              mono("> ")
-            elif .priority <= 4 then
-              mono(" foreground=\"#${config.lib.stylix.colors.base08-hex}\">")
-            elif .priority == 5 then
-              mono(" foreground=\"#${config.lib.stylix.colors.base0D-hex}\">")
-            else
-              mono(" foreground=\"#${config.lib.stylix.colors.base0B-hex}\">")
-            end;
-          def fmt_line:
-            "\(.due | localtime | strftime("%a %H:%M"))  \(priority_marker)\(.summary)";
-          def fmt_line_overdue:
-            "<span foreground=\"#${config.lib.stylix.colors.base08-hex}\">\(.due | localtime | strftime("%a %H:%M"))</span>  \(priority_marker)\(.summary)";
-          # Undated todos: blank date column so summaries line up with the rest.
-          def blank_date: " " * (now | localtime | strftime("%a %H:%M") | length);
-          def fmt_line_undated:
-            "\(blank_date)  \(priority_marker)\(.summary)";
-          def plain_line:
-            "\(if .due == null then blank_date else (.due | localtime | strftime("%a %H:%M")) end)  X \(.summary)";
-          def prio_key: if .priority == 0 then 999 else .priority end;
-          def by_prio: sort_by([prio_key, .due]);
+          # One line per todo, with the same columns as `todo list --sort deadline`
+          # (parts/patches/todoman-sort-deadline.patch): "[ ] <id> <prio> <due> <summary>
+          # @list", ids right-aligned and due dates padded to one common width. Padding
+          # uses no-break spaces, which a tooltip label keeps.
+          def sp: "\u00a0";
+          def pad_left(n): (sp * (n - length)) + .;
+          def pad_right(n): . + (sp * (n - length));
+          def span(colour; s): "<span foreground=\"#\(colour)\">\(s)</span>";
+          def esc:
+            gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+          # Width of a rendered line, without the markup and escapes.
+          def plain:
+            gsub("<[^>]*>"; "")
+            | gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&amp;"; "&");
+
+          def prio: (.priority // 0);
+          def prio_rank: if prio == 0 then 999 else prio end;
+
+          # todoman prints a date-only due date without a time; the porcelain output
+          # turns it into local midnight.
+          def due_text:
+            if .due == null then "(no due date)"
+            elif (.due | localtime | strftime("%H:%M")) == "00:00"
+            then (.due | localtime | strftime("%d.%m.%Y"))
+            else (.due | localtime | strftime("%d.%m.%Y %H:%M")) end;
+
+          # Same glyphs and colours as the terminal list: codicons triangle-up,
+          # circle-filled, triangle-down; a blank when unset keeps the columns aligned.
+          def prio_marker:
+            prio as $p
+            | if $p == 0 then " "
+              elif $p <= 4 then span("${config.lib.stylix.colors.base08-hex}"; "\ueb71")
+              elif $p == 5 then span("${config.lib.stylix.colors.base0D-hex}"; "\uea71")
+              else span("${config.lib.stylix.colors.base0B-hex}"; "\ueb6e") end;
+
+          def fmt_line($idw; $duew):
+            . as $t
+            | ($t | prio_marker) as $prio
+            | ($t | due_text | pad_right($duew)) as $due
+            | (if $t.completed then "[X] " else "[ ] " end)
+            + ($t.id | tostring | pad_left($idw)) + " "
+            + $prio + " "
+            + (if $t.due == null then $due
+               elif $t.due < now then span("${config.lib.stylix.colors.base08-hex}"; $due)
+               elif $t.due < now + 86400 then span("${config.lib.stylix.colors.base0A-hex}"; $due)
+               else $due end)
+            + " "
+            + (if $t.recurring then "\u27f3" else "" end)
+            + ($t.summary | esc)
+            + (if $t.list == null then "" else " @" + ($t.list | esc) end)
+            + (if ($t.percent // 0) > 0 then " (\($t.percent)%)" else "" end)
+            + (if ($t.categories // [] | length) > 0
+               then " [" + ($t.categories | map(esc) | join(", ")) + "]"
+               else "" end);
+
           def due_day: .due | localtime | strftime("%Y-%m-%d");
+
           (now | localtime | strftime("%Y-%m-%d")) as $today
           | [.[] | select(.start == null or .start <= now)] as $startable
-          | ($startable | map(select(.due != null))) as $due
-          | ($startable | map(select(.due == null)) | sort_by([prio_key, .summary])) as $undatedItems
-          | ($due | map(select(.due < now)) | by_prio) as $overdueItems
-          | ($due | map(select(.due >= now and due_day == $today)) | by_prio) as $todayItems
-          | ($due | map(select(.due >= now and due_day != $today)) | by_prio) as $upcomingItems
-          | ($startable | map(plain_line | length) | (if length > 0 then max else 0 end)) as $maxlen
+          | ($startable | map(.id | tostring | length) | (if length > 0 then max else 0 end)) as $idw
+          | ($startable | map(due_text | length) | (if length > 0 then max else 0 end)) as $duew
+          | ($startable | map(select(.due != null and .due < now)) | sort_by([prio_rank, .due])) as $overdueItems
+          | ($startable | map(select(.due != null and .due >= now and due_day == $today)) | sort_by([prio_rank, .due])) as $todayItems
+          | ($startable | map(select(.due != null and .due >= now and due_day != $today)) | sort_by([prio_rank, .due])) as $upcomingItems
+          | ($startable | map(select(.due == null)) | sort_by([prio_rank, .summary])) as $undatedItems
           | ($overdueItems | length) as $overdue
           | ($todayItems | length) as $dueToday
+          | [ ($overdueItems | map(fmt_line($idw; $duew))),
+              ($todayItems | map(fmt_line($idw; $duew))),
+              ($upcomingItems | map(fmt_line($idw; $duew))),
+              ($undatedItems | map(fmt_line($idw; $duew)))
+            ] as $groups
+          | ($groups | map(map(plain | length)) | add | (if length > 0 then max else 0 end)) as $width
           | {
               text: (
                 if ($startable | length) == 0 then
@@ -368,13 +405,13 @@ in
                 if ($startable | length) == 0 then
                   "Nothing to do"
                 else
-                  [ ($overdueItems | map(fmt_line_overdue)),
-                    ($todayItems | map(fmt_line)),
-                    ($upcomingItems | map(fmt_line)),
-                    ($undatedItems | map(fmt_line_undated))
-                  ]
-                  | map(select(length > 0) | join("\n"))
-                  | join("\n" + ("─" * $maxlen) + "\n")
+                  # The whole table in the strictly monospaced Nerd Font variant,
+                  # else the columns do not line up.
+                  "<span font_family=\"FiraCode Nerd Font Mono\">"
+                  + ($groups
+                     | map(select(length > 0) | join("\n"))
+                     | join("\n" + ("─" * $width) + "\n"))
+                  + "</span>"
                 end
               )
             }
@@ -1282,7 +1319,8 @@ in
               format = "{}";
               hide-empty-text = true;
               tooltip = true;
-              on-click = "${setsid} -f ${getExe config.programs.kitty.package} --hold -e ${getExe config.programs.todoman.package} list --sort due ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.todoLists} &";
+              # Same order as the tooltip.
+              on-click = "${setsid} -f ${getExe config.programs.kitty.package} --hold -e ${getExe config.programs.todoman.package} list --sort deadline ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.todoLists} &";
             };
 
             "hyprland/window" = {

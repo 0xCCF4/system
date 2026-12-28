@@ -50,6 +50,10 @@ with lib;
         # because of `-Server`), so set HSTS and `-Server` below, the rest only
         # as fallback (`?`).
         hardenHeaders.enable = false;
+        clientCert = {
+          enable = true;
+          onlyPaths = [ "/admin" "/admin/*" ];
+        };
       };
 
       containers.caddy.config = {

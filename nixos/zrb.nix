@@ -168,10 +168,10 @@ in
         zrb-primary.to.hostname = config.mine.zrb.backupSSH;
       };
 
-      systemd.services."zrb-send-daily".environment = { SHELL = "${pkgs.bash}/bin/bash"; };
+      systemd.services."zrb-send-daily".environment = { SHELL = getExe pkgs.bash; };
 
       systemd.services."zrb-backup-on-shutdown" = mkIf config.mine.zrb.backupOnShutdown {
-        environment = { SHELL = "${pkgs.bash}/bin/bash"; };
+        environment = { SHELL = getExe pkgs.bash; };
         description = "Shutdown hook ZRB backup";
 
         wantedBy = [ "multi-user.target" ];
@@ -195,15 +195,15 @@ in
             Type = "oneshot";
 
             # Runs during shutdown
-            ExecStop = "${
+            ExecStop = getExe (
               pkgs.writeShellApplication {
                 name = "zrb-backup-on-shutdown";
                 text = ''
                   current_vt=$(cat /sys/class/tty/tty0/active)
                   current_vt=''${current_vt#tty}
-                  trap '${pkgs.kbd}/bin/chvt "$current_vt" || true' EXIT
+                  trap '${getExe' pkgs.kbd "chvt"} "$current_vt" || true' EXIT
 
-                  ${pkgs.kbd}/bin/chvt 8 || true
+                  ${getExe' pkgs.kbd "chvt"} 8 || true
                   sleep 0.2
 
                   # /run/wrappers/bin/sudo -u ${dailyService.serviceConfig.User} -n \
@@ -211,14 +211,14 @@ in
                   #   ${dailyService.serviceConfig.ExecStartPre} || true
 
                   /run/wrappers/bin/sudo -u ${dailyService.serviceConfig.User} -n \
-                    ${pkgs.coreutils}/bin/env SHELL=${pkgs.bash}/bin/bash \
+                    ${getExe' pkgs.coreutils "env"} SHELL=${getExe pkgs.bash} \
                     ${dailyService.serviceConfig.ExecStart} --tui || true
 
                   sleep 1
                   exit 0
                 '';
               }
-            }/bin/zrb-backup-on-shutdown";
+            );
 
             RemainAfterExit = true;
 
@@ -256,7 +256,7 @@ in
               rearm = pkgs.writeShellScript "${unit}-retry-rearm" ''
                 if [ "$EXIT_CODE" != exited ] || [ "$EXIT_STATUS" != 0 ]; then
                   echo "send failed ($EXIT_CODE $EXIT_STATUS), next try in ${config.mine.zrb.retry.interval}"
-                  ${config.systemd.package}/bin/systemctl restart --no-block ${unit}-retry.timer
+                  ${getExe' config.systemd.package "systemctl"} restart --no-block ${unit}-retry.timer
                 fi
               '';
             in

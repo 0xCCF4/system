@@ -114,6 +114,12 @@ in
           header /.well-known/element/jitsi Access-Control-Allow-Origin "*"
           header /.well-known/element/jitsi Content-Type "application/json"
         '';
+        clientCert = {
+          enable = true;
+          optional = true;
+          listeners = "public";
+          forward = true;
+        };
       };
 
       containers.jitsi = {
@@ -178,6 +184,9 @@ in
             virtualHosts.${jitsiDomain}.extraConfig = ''
               jitsi_trusted_prefixes = ${luaList cfg.trustedPrefixes}
               jitsi_matrix_backend = "${if matrixAuth then "userinfo" else "none"}"
+              -- count the client certificate the outer caddy verified on the public
+              -- listener as host auth (see the plugin's header)
+              jitsi_client_cert_auth = true
             '' + optionalString matrixAuth ''
               jitsi_matrix_userinfo_url = "${synapseUserinfoUrl}"
               jitsi_matrix_server_name = "${hostConfig.mine.info.domain}"

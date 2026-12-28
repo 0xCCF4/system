@@ -15,7 +15,9 @@ with lib;
 
       pkiDir = ../../pki;
       rootCertPath = pkiDir + "/root-ca.pem";
+      clientCertPath = pkiDir + "/client-ca.pem";
       crlPath = pkiDir + "/crl.pem";
+      clientCrlPath = pkiDir + "/client-crl.pem";
 
       hasBootstrap = builtins.pathExists rootCertPath;
     in
@@ -30,9 +32,10 @@ with lib;
         };
       };
 
-      # Static files only: the root cert (AIA caIssuers) and the CRL (CRL
-      # distribution point), both signed offline by `pki` (pkgs/pki). No OCSP,
-      # no key material on lux.
+      # Static files only: the root cert, the client intermediate cert and
+      # one CRL per issuer. These are the AIA caIssuers and CRL distribution
+      # points embedded in issued certs. All are signed offline by `pki`
+      # (pkgs/pki). No OCSP, no key material on lux.
       containers.pki = mkIf hasBootstrap {
         autoStart = true;
         privateNetwork = true;
@@ -50,6 +53,10 @@ with lib;
             "pki/root-ca.pem".source = rootCertPath;
           } // optionalAttrs (builtins.pathExists crlPath) {
             "pki/crl.pem".source = crlPath;
+          } // optionalAttrs (builtins.pathExists clientCertPath) {
+            "pki/client-ca.pem".source = clientCertPath;
+          } // optionalAttrs (builtins.pathExists clientCrlPath) {
+            "pki/client-crl.pem".source = clientCrlPath;
           };
 
           services.caddy = {
@@ -57,7 +64,7 @@ with lib;
             virtualHosts.":8080" = {
               extraConfig = ''
                 # public by design: the CA's public material, nothing else
-                @public_files path /root-ca.pem /crl.pem
+                @public_files path /root-ca.pem /crl.pem /client-ca.pem /client-crl.pem
                 handle @public_files {
                   root * /etc/pki
                   file_server

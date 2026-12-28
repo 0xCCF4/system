@@ -91,7 +91,7 @@ in
     # rarely used, historically buggy modules never load, not even by an explicit modprobe
     # (stronger than boot.blacklistedKernelModules, which only stops the autoload by alias);
     # kept on purpose: squashfs, erofs, udf, hfsplus, exfat, ntfs3 (ISOs, DVDs, Mac/Windows drives)
-    boot.extraModprobeConfig = concatMapStrings (module: "install ${module} ${pkgs.coreutils}/bin/false\n") [
+    boot.extraModprobeConfig = concatMapStrings (module: "install ${module} ${getExe' pkgs.coreutils "false"}\n") [
       "dccp" "sctp" "rds" "tipc" "n_hdlc" "ax25" "netrom" "x25" "rose" "decnet" "econet" # obscure network protocols, (remotely) auto-loadable
       "af_802154" "ipx" "appletalk" "psnap" "p8022" "p8023" "can" "atm" # same
       "adfs" "affs" "bfs" "befs" "cramfs" "efs" "freevxfs" "hpfs" "jffs2" "jfs" "minix" # rare filesystems, loaded by mounting a crafted image

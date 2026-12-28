@@ -1,8 +1,14 @@
 { lib
 , config
+, osConfig
 , ...
 }:
 with lib;
+let
+  # This user's client certificate on this host (nixos/tls.nix), null when it
+  # has none. `or` also covers a missing osConfig.
+  hostCert = osConfig.mine.tls.clientCert.files.${config.home.username} or null;
+in
 {
   imports = [
     ./persistence.nix
@@ -35,6 +41,32 @@ with lib;
         "cat"
         "/run/agenix/caldav-password"
       ];
+    };
+
+    clientCertFile = mkOption {
+      type = types.nullOr types.str;
+      default = if hostCert != null then hostCert.chainFile else null;
+      defaultText = literalMD "`osConfig.mine.tls.clientCert.files.<username>.chainFile` when the host holds a certificate for this user, else `null`";
+      description = ''
+        File holding the TLS client certificate (a PEM file, leaf first, followed
+        by the intermediate certificate) that vdirsyncer presents to the CalDAV
+        server. Defaults to this user's certificate on the host
+        (`mine.tls.clientCert`); set null to send none.
+      '';
+      example = "/run/agenix/caldav-client-cert";
+    };
+
+    clientKeyFile = mkOption {
+      type = types.nullOr types.str;
+      default = if hostCert != null then hostCert.keyFile else null;
+      defaultText = literalMD "`osConfig.mine.tls.clientCert.files.<username>.keyFile` when the host holds a certificate for this user, else `null`";
+      description = ''
+        File holding the private key of `clientCertFile` (a PEM file). Both
+        options have to be set, otherwise vdirsyncer sends no certificate.
+        Defaults to this user's key on the host (`mine.tls.clientCert`); set
+        null to send none.
+      '';
+      example = "/run/agenix/caldav-client-key";
     };
 
     defaultList = mkOption {
@@ -92,6 +124,12 @@ with lib;
             "from b"
           ];
           conflictResolution = "remote wins";
+        }
+        // optionalAttrs (cfg.clientCertFile != null && cfg.clientKeyFile != null) {
+          authCert = [
+            cfg.clientCertFile
+            cfg.clientKeyFile
+          ];
         };
       };
 
@@ -112,9 +150,9 @@ with lib;
         Service = {
           Type = "oneshot";
           ExecStart = [
-            "${config.programs.vdirsyncer.package}/bin/vdirsyncer discover"
-            "${config.programs.vdirsyncer.package}/bin/vdirsyncer metasync"
-            "${config.programs.vdirsyncer.package}/bin/vdirsyncer sync"
+            "${getExe' config.programs.vdirsyncer.package "vdirsyncer"} discover"
+            "${getExe' config.programs.vdirsyncer.package "vdirsyncer"} metasync"
+            "${getExe' config.programs.vdirsyncer.package "vdirsyncer"} sync"
           ];
         };
       };

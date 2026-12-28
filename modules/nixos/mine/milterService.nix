@@ -8,6 +8,7 @@
 # This is a plain function, not a NixOS module.  A milter module merges the
 # returned attribute set into its config, so the hardening lives in one place.
 { config
+, lib
 , pkgs
 , name
 , description
@@ -51,7 +52,7 @@ in
       Group = group;
       SupplementaryGroups = extraGroups;
       Environment = environment;
-      ExecStart = "${python}/bin/python3 ${script}";
+      ExecStart = "${lib.getExe' python "python3"} ${script}";
       RuntimeDirectory = runtimeDirectory;
       # libmilter creates the socket with 0777 & ~umask.  The umask 0007
       # yields mode 0770, so only the Postfix group can connect.

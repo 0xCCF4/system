@@ -81,9 +81,9 @@ with lib;
       dkimSelector = "${head (splitString "." domain)}-${dkim.selectorSuffix}";
 
       dkimRsaGenerator = bits: { pkgs, file, ... }: ''
-        key=$(${pkgs.openssl}/bin/openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:${toString bits})
-        printf '%s\n' "$key" | ${pkgs.openssl}/bin/openssl pkey -pubout -outform DER \
-          | ${pkgs.coreutils}/bin/base64 -w0 > ${escapeShellArg (file + ".pub")}
+        key=$(${getExe pkgs.openssl} genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:${toString bits})
+        printf '%s\n' "$key" | ${getExe pkgs.openssl} pkey -pubout -outform DER \
+          | ${getExe' pkgs.coreutils "base64"} -w0 > ${escapeShellArg (file + ".pub")}
         printf '%s\n' "$key"
       '';
 
@@ -306,6 +306,7 @@ with lib;
             mkForce "check_sasl_access,hash:/etc/postfix/readonly_logins,permit_sasl_authenticated,reject";
           services.postfix.submissionsOptions.smtpd_client_restrictions =
             mkForce "check_sasl_access,hash:/etc/postfix/readonly_logins,permit_sasl_authenticated,reject";
+          services.postfix.submissionsOptions.smtpd_tls_security_level = "encrypt";
 
           # rspamd's url_redirector requests the URL shorteners found in mails (bit.ly
           # etc.) to resolve them: per-recipient tracking links would confirm to the

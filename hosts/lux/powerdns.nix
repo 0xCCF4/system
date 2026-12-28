@@ -362,10 +362,10 @@ with lib;
 
       # PowerDNS edns-cookie-secret must be exactly 32 hex chars (16 bytes);
       # agenix-rekey's built-in "hex" generator produces 48 (24 bytes).
-      age.generators.hex32 = { pkgs, ... }: "${pkgs.openssl}/bin/openssl rand -hex 16";
+      age.generators.hex32 = { pkgs, ... }: "${getExe pkgs.openssl} rand -hex 16";
       # hmac-sha256 TSIG keys are base64-encoded 32-byte secrets (pdnsutil's own
       # expected format), not the hex the hex32 generator above produces.
-      age.generators.base64_32 = { pkgs, ... }: "${pkgs.openssl}/bin/openssl rand -base64 32";
+      age.generators.base64_32 = { pkgs, ... }: "${getExe pkgs.openssl} rand -base64 32";
 
       noxa.secrets.def = [
         {
@@ -462,7 +462,7 @@ with lib;
             "+${pkgs.writeShellScript "pdns-zone-serial" ''
               set -eu
               state=/var/lib/powerdns/zone-serial-${domain}
-              hash=$(${pkgs.coreutils}/bin/sha256sum ${zoneFilePath} | ${pkgs.coreutils}/bin/cut -d' ' -f1)
+              hash=$(${getExe' pkgs.coreutils "sha256sum"} ${zoneFilePath} | ${getExe' pkgs.coreutils "cut"} -d' ' -f1)
               oldHash= oldSerial=0
               [ -f "$state" ] && read -r oldHash oldSerial < "$state"
               serial=$oldSerial
@@ -472,10 +472,10 @@ with lib;
                 mv "$state.tmp" "$state"
               fi
               mkdir -p /run/pdns/zones
-              ${pkgs.gnused}/bin/sed -E \
+              ${getExe pkgs.gnused} -E \
                 's/^(${escapeRegex domain}\. IN SOA [^(]*\()0 /\1'"$serial"' /' \
                 ${zoneFilePath} > /run/pdns/zones/${domain}.zone
-              ${pkgs.gnugrep}/bin/grep -q "(''${serial} " /run/pdns/zones/${domain}.zone
+              ${getExe pkgs.gnugrep} -q "(''${serial} " /run/pdns/zones/${domain}.zone
               chmod 0644 /run/pdns/zones/${domain}.zone
             ''}"
             "+${pkgs.writeShellScript "pdns-init-dnssec-db" ''
@@ -487,7 +487,7 @@ with lib;
               chown pdns:pdns /var/lib/powerdns
               db=/var/lib/powerdns/dnssec.sqlite3
               if [ ! -f "$db" ]; then
-                ${pkgs.pdns}/bin/pdnsutil create-bind-db "$db"
+                ${getExe' pkgs.pdns "pdnsutil"} create-bind-db "$db"
                 chown pdns:pdns "$db"
               fi
             ''}"
@@ -498,16 +498,16 @@ with lib;
               chmod 600 /run/pdns/secrets/edns-cookie-secret.conf
             ''}"
             "+${pkgs.writeShellScript "pdns-tsig-key-import" ''
-              ${pkgs.pdns}/bin/pdnsutil tsigkey import ${tsigKeyName} hmac-sha256 "$(cat /run/secrets/powerdns-tsig-key)"
-              ${pkgs.pdns}/bin/pdnsutil metadata set ${domain} TSIG-ALLOW-AXFR ${tsigKeyName}
+              ${getExe' pkgs.pdns "pdnsutil"} tsigkey import ${tsigKeyName} hmac-sha256 "$(cat /run/secrets/powerdns-tsig-key)"
+              ${getExe' pkgs.pdns "pdnsutil"} metadata set ${domain} TSIG-ALLOW-AXFR ${tsigKeyName}
             ''}"
             # DNSSEC: the zone is signed from the first start on (keys in the persisted
             # dnssec.sqlite3). The DS record has to be published at the registrar (DENIC)
             # once by hand: `pdnsutil export-zone-ds <domain>` in this container;
             # dnssec-ds-check on lux reports whether it matches.
             "+${pkgs.writeShellScript "pdns-secure-zone" ''
-              if ${pkgs.pdns}/bin/pdnsutil show-zone ${domain} 2>&1 | ${pkgs.gnugrep}/bin/grep -q "Zone is not actively secured"; then
-                ${pkgs.pdns}/bin/pdnsutil secure-zone ${domain}
+              if ${getExe' pkgs.pdns "pdnsutil"} show-zone ${domain} 2>&1 | ${getExe pkgs.gnugrep} -q "Zone is not actively secured"; then
+                ${getExe' pkgs.pdns "pdnsutil"} secure-zone ${domain}
               fi
             ''}"
           ];
@@ -515,7 +515,7 @@ with lib;
           # NOTIFY on restart
           systemd.services.pdns.serviceConfig.ExecStartPost = [
             "+${pkgs.writeShellScript "pdns-notify-secondaries" ''
-              ${pkgs.pdns}/bin/pdns_control --socket-dir=/run/pdns notify ${domain} \
+              ${getExe' pkgs.pdns "pdns_control"} --socket-dir=/run/pdns notify ${domain} \
                 || echo "could not queue the NOTIFY for ${domain}" >&2
             ''}"
           ];

@@ -28,7 +28,7 @@ with lib;
         (filterAttrs (_: route: route.anubis.enable) config.mine.services.caddyProxy.routes);
     in
     {
-      age.generators.hex64 = { pkgs, ... }: "${pkgs.openssl}/bin/openssl rand -hex 32";
+      age.generators.hex64 = { pkgs, ... }: "${getExe pkgs.openssl} rand -hex 32";
 
       noxa.secrets.def = [
         {
@@ -125,8 +125,8 @@ with lib;
                 needsACME = vhost: !(lib.hasPrefix "http://" vhost.hostName)
                   && certModeOf vhost.hostName == "public";
                 certFor = hostName: if lib.hasPrefix "mta-sts." hostName then "mta-sts.${domain}" else hostName;
-                names = map (vhost: vhost.hostName)
-                  (lib.filter needsACME (lib.attrValues config.services.caddy.virtualHosts));
+                names = lib.unique (map (vhost: vhost.hostName)
+                  (lib.filter needsACME (lib.attrValues config.services.caddy.virtualHosts)));
                 anyInternal = lib.any
                   (vhost: certModeOf vhost.hostName == "internal")
                   (lib.attrValues config.services.caddy.virtualHosts);
@@ -177,16 +177,23 @@ with lib;
             # not belong in the access logs (vhosts with an own logFormat keep it)
             ({ lib, ... }: {
               options.services.caddy.virtualHosts = lib.mkOption {
-                type = lib.types.attrsOf (lib.types.submodule ({ config, ... }: {
-                  logFormat = lib.mkDefault ''
-                    output file /var/log/caddy/access-${lib.replaceStrings [ "/" " " ] [ "_" "_" ] config.hostName}.log
-                    format filter {
-                      request>uri query {
-                        replace access_token REDACTED
+                type = lib.types.attrsOf (lib.types.submodule ({ config, name, ... }:
+                  let
+                    # A split vhost is keyed "<hostname>~<listener class>" and gets
+                    # its own log file rather than sharing the hostname's.
+                    splitSuffix = lib.optionalString (name != config.hostName)
+                      "-${lib.last (lib.splitString "~" name)}";
+                  in
+                  {
+                    logFormat = lib.mkDefault ''
+                      output file /var/log/caddy/access-${lib.replaceStrings [ "/" " " ] [ "_" "_" ] config.hostName}${splitSuffix}.log
+                      format filter {
+                        request>uri query {
+                          replace access_token REDACTED
+                        }
                       }
-                    }
-                  '';
-                }));
+                    '';
+                  }));
               };
             })
           ];

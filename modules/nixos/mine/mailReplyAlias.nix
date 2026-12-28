@@ -25,7 +25,7 @@ let
           # symlinks /etc/postfix to it.  SNM's sender_login_maps therefore
           # uses hash:/etc/postfix/vaccounts.
           "vaccountsmap=hash:/var/lib/postfix/conf/vaccounts"
-          "postmap=${config.services.postfix.package}/bin/postmap"
+          "postmap=${getExe' config.services.postfix.package "postmap"}"
           "debug=${if cfg.debug then "1" else "0"}"
         ]
         ++ lib.mapAttrsToList (_: acct: "account.${acct.login}=${acct.primary}") cfg.accounts
@@ -127,7 +127,7 @@ in
     }
 
     (import ./milterService.nix {
-      inherit config pkgs;
+      inherit config lib pkgs;
       name = serviceName;
       description = "Reply-to-alias Postfix milter";
       script = ./mailReplyAlias/reply_alias_milter.py;

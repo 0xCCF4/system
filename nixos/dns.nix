@@ -131,7 +131,7 @@ with lib;
             + "hosts";
           # `=name` is exact match
           blockedNames = pkgs.runCommand "dnscrypt-proxy-blocked-names" { } ''
-            ${pkgs.gawk}/bin/awk '$1 == "0.0.0.0" && $2 != "0.0.0.0" { print "=" $2 }' ${hostsFile} > $out
+            ${getExe' pkgs.gawk "awk"} '$1 == "0.0.0.0" && $2 != "0.0.0.0" { print "=" $2 }' ${hostsFile} > $out
           '';
         in
         {

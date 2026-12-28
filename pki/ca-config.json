@@ -1,13 +1,21 @@
 {
-  "_comment": "Profiles for `pki` (openssl). Root-only design, no intermediate. The CRL/issuer URLs are not in here: `pki issue` adds them from mine.info.domain, which is private. `days` is the default validity, `pki init/issue --expire` overrides it. key_usage/ext_key_usage are openssl names; RSA leaves get keyEncipherment added.",
+  "_comment": "Profiles for `pki` (openssl). One root, plus one `client` intermediate that it signs (see pkgs/pki/src/pki/ca.py). The CRL/issuer URLs are not in here: `pki issue` adds them from mine.info.domain, which is private, and points them at the issuing CA's own files. `days` is the default validity, `pki init/issue --expire` overrides it. `root` is the self-signed CA's validity, `intermediate` is any CA under it (pathlen:0). key_usage/ext_key_usage are openssl names; RSA leaves get keyEncipherment added.",
   "root": {
     "days": 3650
+  },
+  "intermediate": {
+    "days": 365
   },
   "profiles": {
     "server": {
       "days": 1095,
       "key_usage": ["digitalSignature"],
       "ext_key_usage": ["serverAuth"]
+    },
+    "client": {
+      "days": 90,
+      "key_usage": ["digitalSignature"],
+      "ext_key_usage": ["clientAuth"]
     }
   }
 }

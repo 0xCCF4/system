@@ -97,7 +97,7 @@ with lib;
           '') apiTokenHosts}
           echo "DELETE FROM api_keys WHERE description LIKE 'nix:%' AND description NOT IN (${concatMapStringsSep ", " (host: "'nix:${host}'") apiTokenHosts});"
           echo "COMMIT;"
-        } | ${pkgs.util-linux}/bin/runuser -u postgres -- ${config.containers.miniflux.config.services.postgresql.package}/bin/psql -v ON_ERROR_STOP=1 -d miniflux
+        } | ${getExe' pkgs.util-linux "runuser"} -u postgres -- ${getExe' config.containers.miniflux.config.services.postgresql.package "psql"} -v ON_ERROR_STOP=1 -d miniflux
       '';
 
       # Rendered at evaluation time, so a malformed list fails the build, not the unit.
@@ -149,7 +149,7 @@ with lib;
       # the admin user from them (`CREATE_ADMIN`), and the reconcile unit authenticates with
       # the same pair.
       age.generators.miniflux-admin-credentials = { pkgs, ... }: ''
-        printf 'ADMIN_USERNAME=admin\nADMIN_PASSWORD=%s\n' "$(${pkgs.openssl}/bin/openssl rand -hex 32)"
+        printf 'ADMIN_USERNAME=admin\nADMIN_PASSWORD=%s\n' "$(${getExe pkgs.openssl} rand -hex 32)"
       '';
 
       # Public, for feed reader apps on devices outside cloud-admin (phone). No anubis: the API
@@ -163,6 +163,7 @@ with lib;
           domain = feedsDomain;
         };
         wireguardNetworks.cloud-admin.hostname = feedsDomain;
+        clientCert.enable = true;
       };
 
       systemd.tmpfiles.rules = [

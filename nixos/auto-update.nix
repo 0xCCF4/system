@@ -83,7 +83,7 @@ with lib;
       cfg = config.mine.autoUpdate;
 
       lockFile = escapeShellArg cfg.lockFile;
-      flock = "${pkgs.util-linux}/bin/flock";
+      flock = getExe' pkgs.util-linux "flock";
 
       # build limits of the update, passed to both nixos-rebuild calls
       buildFlags = concatStringsSep " " (
@@ -234,7 +234,7 @@ with lib;
       };
 
       systemd.services.nix-gc.script = mkIf config.nix.gc.automatic (mkForce
-        "exec ${flock} ${lockFile} ${config.nix.package.out}/bin/nix-collect-garbage ${config.nix.gc.options}");
+        "exec ${flock} ${lockFile} ${getExe' config.nix.package.out "nix-collect-garbage"} ${config.nix.gc.options}");
 
       systemd.timers.auto-update = {
         description = "Timer for auto-update";

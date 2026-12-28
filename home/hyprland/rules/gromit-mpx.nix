@@ -44,7 +44,7 @@ with builtins;
         {
           _args = [
             (generators.mkLuaInline "mainMod .. \" + t\"")
-            (generators.mkLuaInline "hl.dsp.exec_cmd(\"${gromit}/bin/gromit-mpx -t\")")
+            (generators.mkLuaInline "hl.dsp.exec_cmd(\"${getExe' gromit "gromit-mpx"} -t\")")
           ];
         }
       ];

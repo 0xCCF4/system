@@ -131,7 +131,7 @@ in
       in
       {
         postStart = mkAfter ''
-          ${pkgs.iproute2}/bin/ip -6 route replace ${cfg.addresses.${name}}/128 dev ve-${name}
+          ${getExe' pkgs.iproute2 "ip"} -6 route replace ${cfg.addresses.${name}}/128 dev ve-${name}
         '';
       });
 

@@ -38,6 +38,7 @@ with lib;
           extraConfig = ''
             reverse_proxy /_matrix/* /_synapse/* [${config.containers.mtx-syn.localAddress6}]:8008
           '';
+          clientCert.enable = true;
         };
       };
 

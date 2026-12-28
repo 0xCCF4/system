@@ -15,7 +15,14 @@ from pki import openssl
 from pki import repo
 from pki import root as root_mod
 
-PROFILES = {"root": {"days": 3650}, "profiles": {"server": {"days": 1095, "ext_key_usage": ["serverAuth"]}}}
+PROFILES = {
+    "root": {"days": 3650},
+    "intermediate": {"days": 365},
+    "profiles": {
+        "server": {"days": 1095, "ext_key_usage": ["serverAuth"]},
+        "client": {"days": 90, "key_usage": ["digitalSignature"], "ext_key_usage": ["clientAuth"]},
+    },
+}
 
 
 @pytest.fixture(autouse=True)
@@ -143,6 +150,10 @@ def issue_calls(monkeypatch):
     monkeypatch.setattr(cli.openssl, "certinfo", lambda cert_pem: FAKE_INFO)
     monkeypatch.setattr(cli.nixeval, "domain", lambda **kw: "example.com")
     monkeypatch.setattr(cli.nixeval, "master_identity", lambda **kw: (Path("id"), "age1..."))
+    # the CA that signs has to exist (cert + encrypted key); content is unused
+    for path in (repo.ca_cert(), repo.ca_key_ciphertext()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"CA-CERT[{path.name}]")
     return calls
 
 
@@ -206,13 +217,97 @@ def test_issue_rsa4096_adds_key_encipherment(issue_calls):
 def test_issue_records_ledger_entry(issue_calls):
     assert _issue("--san", "a.example,b.example", "--san", "10.0.0.1") == 0
 
-    entry = cli.ledger_mod.load(repo.issued_certs_ledger())["certs"]["x"]
+    entry = cli.ledger_mod.load(repo.issued_certs_ledger())["certs"]["x"][-1]
     assert entry["cn"] == "x.example"
     assert entry["serial"] == "255"  # decimal, like the cfssl-era entries
     assert entry["authority_key_id"] == "AA:BB"
     assert entry["sans"] == ["x.example", "a.example", "b.example", "10.0.0.1"]
     assert entry["revoked"] is False
     assert "subjectAltName = DNS:x.example,DNS:a.example,DNS:b.example,IP:10.0.0.1" in issue_calls[0]["config"]
+
+
+def _sequence_certinfo(monkeypatch, *serials: int) -> None:
+    infos = iter(
+        openssl.CertInfo(
+            common_name="x.example", serial=serial, subject_key_id="11:22",
+            authority_key_id="AA:BB", not_before="2026-01-01T00:00:00Z",
+            not_after="2027-01-01T00:00:00Z",
+        )
+        for serial in serials
+    )
+    monkeypatch.setattr(cli.openssl, "certinfo", lambda cert_pem: next(infos))
+
+
+def test_issuing_twice_under_one_name_appends_a_generation(issue_calls, monkeypatch, capsys):
+    _sequence_certinfo(monkeypatch, 0xAAAA, 0xBBBB)
+
+    assert _issue() == 0
+    assert _issue() == 0
+
+    gens = cli.ledger_mod.load(repo.issued_certs_ledger())["certs"]["x"]
+    assert [gen["serial"] for gen in gens] == ["43690", "48059"]
+    assert gens[0]["superseded_by"] == "48059"
+    assert gens[1]["superseded_by"] is None
+
+    issued = repo.issued_cert("x").parent
+    assert repo.issued_cert("x").read_text() == "CERT-PEM"  # stable path: newest
+    assert (issued / "x" / "aaaa.pem").read_text() == "CERT-PEM"
+    assert (issued / "x" / "bbbb.pem").read_text() == "CERT-PEM"
+    assert not (issued / "x" / "aaaa-key.pem").exists()  # no old private keys
+
+    out = capsys.readouterr().out
+    assert "x: aaaa (valid until 2027-01-01) -> bbbb (valid until 2027-01-01)" in out
+    assert "aaaa stays valid until 2027-01-01" in out
+    assert "pki revoke x --serial aaaa" in out
+
+
+def test_revoke_serial_hits_the_older_generation(issue_calls, monkeypatch):
+    _sequence_certinfo(monkeypatch, 0xAAAA, 0xBBBB)
+    assert _issue() == 0
+    assert _issue() == 0
+
+    args = cli.build_parser().parse_args(["revoke", "x", "--serial", "aaaa"])
+    assert cli.cmd_revoke(args) == 0
+
+    old, newest = cli.ledger_mod.load(repo.issued_certs_ledger())["certs"]["x"]
+    assert old["revoked"] is True
+    assert newest["revoked"] is False
+
+
+def test_revoke_all_revokes_every_generation(issue_calls, monkeypatch):
+    _sequence_certinfo(monkeypatch, 0xAAAA, 0xBBBB)
+    assert _issue() == 0
+    assert _issue() == 0
+
+    args = cli.build_parser().parse_args(["revoke", "x", "--all"])
+    assert cli.cmd_revoke(args) == 0
+
+    assert all(gen["revoked"] for gen in cli.ledger_mod.load(repo.issued_certs_ledger())["certs"]["x"])
+
+
+def test_status_shows_the_overlap_and_the_all_flag(issue_calls, monkeypatch, capsys):
+    _sequence_certinfo(monkeypatch, 0xAAAA, 0xBBBB)
+    assert _issue() == 0
+    assert _issue() == 0
+
+    assert cli.cmd_status(cli.build_parser().parse_args(["status"])) == 0
+    out = capsys.readouterr().out
+    assert out.count("x: x.example") == 2  # newest + the older one, still valid
+    assert "serial bbbb, stable issued/x.pem" in out
+    assert "serial aaaa, older generation" in out
+
+    assert cli.cmd_revoke(cli.build_parser().parse_args(["revoke", "x", "--serial", "aaaa"])) == 0
+    capsys.readouterr()  # discard the revoke message
+    assert cli.cmd_status(cli.build_parser().parse_args(["status"])) == 0
+    out = capsys.readouterr().out
+    assert out.count("x: x.example") == 1  # a revoked older generation is hidden
+    assert "serial aaaa" not in out
+
+    assert cli.cmd_status(cli.build_parser().parse_args(["status", "--all"])) == 0
+    out = capsys.readouterr().out
+    assert out.count("x: x.example") == 2
+    assert "REVOKED" in out
+    assert "serial aaaa" in out
 
 
 def test_issue_writes_cert_and_key_to_private_dir_only(issue_calls):
@@ -231,7 +326,7 @@ def test_revoke_needs_no_ca_key_at_all(issue_calls):
     revoke_args = cli.build_parser().parse_args(["revoke", "x", "--reason", "keycompromise"])
     assert cli.cmd_revoke(revoke_args) == 0
 
-    entry = cli.ledger_mod.load(repo.issued_certs_ledger())["certs"]["x"]
+    entry = cli.ledger_mod.load(repo.issued_certs_ledger())["certs"]["x"][-1]
     assert entry["revoked"] is True
     assert entry["reason"] == "keycompromise"
 
@@ -243,6 +338,8 @@ def gencrl_calls(monkeypatch):
     # the CA cert's SKI is what the ledger entries' AKI is matched against
     monkeypatch.setattr(cli.openssl, "certinfo", lambda cert_pem: FAKE_INFO)
     repo.ca_cert().write_text("CA-CERT")
+    repo.ca_key_ciphertext().parent.mkdir(parents=True, exist_ok=True)
+    repo.ca_key_ciphertext().write_text("CA-KEY-CIPHERTEXT")
     return calls
 
 
@@ -282,7 +379,7 @@ def test_gencrl_lists_revoked_certs_of_the_current_ca(monkeypatch, gencrl_calls)
 
 def test_status_reports_from_the_ledger(issue_calls, capsys):
     assert _issue() == 0
-    assert cli.cmd_status() == 0
+    assert cli.cmd_status(cli.build_parser().parse_args(["status"])) == 0
     out = capsys.readouterr().out
     assert "x.example" in out
     assert "server" in out

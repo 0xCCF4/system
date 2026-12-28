@@ -3,6 +3,8 @@
 , openssl
 , age
 , nix
+, qrencode
+, iproute2
 }:
 
 # openssl >= 3.5 for ML-DSA
@@ -23,7 +25,8 @@ python3Packages.buildPythonApplication {
     "--prefix"
     "PATH"
     ":"
-    (lib.makeBinPath [ openssl.bin age nix ])
+    # qrencode and iproute2 (`ip -j addr`) for `pki enroll-phone`
+    (lib.makeBinPath [ openssl.bin age nix qrencode iproute2 ])
   ];
 
   meta.mainProgram = "pki";

@@ -76,7 +76,7 @@ in
     }
 
     (import ./milterService.nix {
-      inherit config pkgs;
+      inherit config lib pkgs;
       name = "mail-service-tag";
       description = "Inbound service-subject-tagging Postfix milter";
       script = ./mailServiceTag/mail_service_tag_milter.py;

@@ -1,0 +1,120 @@
+--- a/doc/configcommands.dsv
++++ b/doc/configcommands.dsv
+@@ -151,6 +151,8 @@
+ show-read-articles||[yes/no]||yes||If set to `yes`, then all articles of a feed are listed in the article list. If set to `no`, then only unread articles are listed.||show-read-articles no
+ show-read-feeds||[yes/no]||yes||If set to `yes`, then all feeds, including those without unread articles, are listed. If set to `no`, then only feeds with one or more unread articles are list.||show-read-feeds no
+ show-title-bar||[yes/no]||yes||If set to `no`, then the title bar will not be displayed. (The title bar is usually at the top of the screen, but see <<swap-title-and-hints,`swap-title-and-hints`>> setting.)||show-title-bar no
++ssl-client-cert-file||<path>||""||Path of a PEM file that holds the TLS client certificate (followed by any intermediate certificates, leaf first) that Newsboat presents to an HTTPS server. An empty value means that no client certificate is sent.||ssl-client-cert-file "~/client.pem"
++ssl-client-key-file||<path>||""||Path of a PEM file that holds the private key for <<ssl-client-cert-file,`ssl-client-cert-file`>>. An empty value makes libcurl read the key from the certificate file.||ssl-client-key-file "~/client.key"
+ ssl-verifyhost||[yes/no]||yes||If set to `no`, skip verification of the certificate's name against host.||ssl-verifyhost no
+ ssl-verifypeer||[yes/no]||yes||If set to `no`, skip verification of the peer's SSL certificate.||ssl-verifypeer no
+ suppress-first-reload||[yes/no]||no||If set to `yes`, then the first automatic reload will be suppressed if <<auto-reload,`auto-reload`>> is set to `yes`.||suppress-first-reload yes
+--- a/rss/parser.cpp
++++ b/rss/parser.cpp
+@@ -31,13 +31,17 @@
+ 	const std::string& proxy,
+ 	const std::string& proxy_auth,
+ 	long int proxy_type,
+-	const bool ssl_verify)
++	const bool ssl_verify,
++	const std::string& ssl_client_cert,
++	const std::string& ssl_client_key)
+ 	: to(timeout)
+ 	, ua(user_agent)
+ 	, prx(proxy)
+ 	, prxauth(proxy_auth)
+ 	, prxtype(proxy_type)
+ 	, verify_ssl(ssl_verify)
++	, client_cert(ssl_client_cert)
++	, client_key(ssl_client_key)
+ 	, doc(0)
+ 	, lm(0)
+ {
+@@ -71,6 +75,14 @@
+ 	}
+ 	curl_easy_setopt(easyhandle.ptr(), CURLOPT_URL, url.c_str());
+ 	curl_easy_setopt(easyhandle.ptr(), CURLOPT_SSL_VERIFYPEER, verify_ssl);
++	if (!client_cert.empty()) {
++		curl_easy_setopt(
++			easyhandle.ptr(), CURLOPT_SSLCERT, client_cert.c_str());
++	}
++	if (!client_key.empty()) {
++		curl_easy_setopt(
++			easyhandle.ptr(), CURLOPT_SSLKEY, client_key.c_str());
++	}
+ 	curl_easy_setopt(easyhandle.ptr(), CURLOPT_NOSIGNAL, 1);
+ 	curl_easy_setopt(easyhandle.ptr(), CURLOPT_FOLLOWLOCATION, 1);
+ 	curl_easy_setopt(easyhandle.ptr(), CURLOPT_MAXREDIRS, 10);
+--- a/rss/parser.h
++++ b/rss/parser.h
+@@ -36,7 +36,9 @@
+ 		const std::string& proxy = "",
+ 		const std::string& proxy_auth = "",
+ 		long int proxy_type = CURLPROXY_HTTP,
+-		const bool ssl_verify = true);
++		const bool ssl_verify = true,
++		const std::string& ssl_client_cert = "",
++		const std::string& ssl_client_key = "");
+ 	~Parser();
+ 	nonstd::expected<Feed, Error> parse_url(const std::string& url,
+ 		newsboat::CurlHandle& easyhandle,
+@@ -67,6 +69,8 @@
+ 	const std::string prxauth;
+ 	long int prxtype;
+ 	const bool verify_ssl;
++	const std::string client_cert;
++	const std::string client_key;
+ 	xmlDocPtr doc;
+ 	time_t lm;
+ 	std::string et;
+--- a/src/configcontainer.cpp
++++ b/src/configcontainer.cpp
+@@ -206,6 +206,8 @@
+ 	{
+ 		"prepopulate-query-feeds",
+ 		ConfigData("false", ConfigDataType::BOOL)},
++	{"ssl-client-cert-file", ConfigData("", ConfigDataType::PATH)},
++	{"ssl-client-key-file", ConfigData("", ConfigDataType::PATH)},
+ 	{"ssl-verifyhost", ConfigData("true", ConfigDataType::BOOL)},
+ 	{"ssl-verifypeer", ConfigData("true", ConfigDataType::BOOL)},
+ 	{"proxy", ConfigData("", ConfigDataType::STR)},
+--- a/src/feedretriever.cpp
++++ b/src/feedretriever.cpp
+@@ -193,7 +193,11 @@
+ 			proxy_auth,
+ 			utils::get_proxy_type(proxy_type),
+ 			cfg.get_configvalue_as_bool(
+-				"ssl-verifypeer"));
++				"ssl-verifypeer"),
++			cfg.get_configvalue_as_filepath(
++				"ssl-client-cert-file").to_locale_string(),
++			cfg.get_configvalue_as_filepath(
++				"ssl-client-key-file").to_locale_string());
+ 		time_t lm = 0;
+ 		std::string etag;
+ 		if (!ign || !ign->matches_lastmodified(uri)) {
+--- a/src/utils.cpp
++++ b/src/utils.cpp
+@@ -652,6 +652,22 @@
+ 		CURLOPT_SSL_VERIFYPEER,
+ 		cfg.get_configvalue_as_bool("ssl-verifypeer"));
+ 
++	const Filepath ssl_client_cert =
++		cfg.get_configvalue_as_filepath("ssl-client-cert-file");
++	if (ssl_client_cert != Filepath{}) {
++		curl_easy_setopt(handle.ptr(),
++			CURLOPT_SSLCERT,
++			ssl_client_cert.to_locale_string().c_str());
++	}
++
++	const Filepath ssl_client_key =
++		cfg.get_configvalue_as_filepath("ssl-client-key-file");
++	if (ssl_client_key != Filepath{}) {
++		curl_easy_setopt(handle.ptr(),
++			CURLOPT_SSLKEY,
++			ssl_client_key.to_locale_string().c_str());
++	}
++
+ 	curl_easy_setopt(handle.ptr(), CURLOPT_NOSIGNAL, 1);
+ 	// Accept all of curl's built-in encodings
+ 	curl_easy_setopt(handle.ptr(), CURLOPT_ACCEPT_ENCODING, "");

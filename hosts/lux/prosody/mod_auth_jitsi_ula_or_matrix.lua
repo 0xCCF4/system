@@ -9,7 +9,13 @@
 -- A session passes SASL ANONYMOUS here iff
 --   1. its client address (session.ip) is inside one of `jitsi_trusted_prefixes`
 --      (the fleet's WireGuard ULA /64s), or
---   2. it carries a JWT (Element's "openidtoken-jwt" widget auth, ?token=... on the
+--   2. only with `jitsi_client_cert_auth = true`: the connection presented a TLS client
+--      certificate that our own CA signed. The outer caddy runs `client_auth
+--      verify_if_given` against that CA and sets
+--      `X-Client-Cert-Fp: {http.request.tls.client.fingerprint}` on the upstream hop,
+--      which is empty without a certificate and only non-empty for a verified one
+--      (caddy aborts the handshake otherwise). A well-formed value is 64 hex digits; or
+--   3. it carries a JWT (Element's "openidtoken-jwt" widget auth, ?token=... on the
 --      websocket/BOSH URL) whose context.matrix.token is an OpenID token that our own
 --      homeserver confirms (`jitsi_matrix_backend`):
 --        "userinfo": GET <jitsi_matrix_userinfo_url>?access_token=... (Synapse's
@@ -20,6 +26,15 @@
 --        "none":     no Matrix path, ULA only
 -- Everything else fails SASL (not-authorized); there is no password mechanism at all.
 --
+-- Client certificate header: the SASL callback has no access to the HTTP request, so the
+-- header is copied onto the session when it is created. mod_websocket/mod_bosh are global
+-- modules and fire `websocket-session` / `bosh-session` with `{ session, request }` before
+-- any stanza of that connection is processed; `module:hook_global` receives those events
+-- from a VirtualHost module (same idiom as jitsi's mod_jitsi_session). Note that
+-- net/http/server.lua handle_request rewrites every header key with `k:gsub("-", "_")`
+-- before the event fires, so the key is `x_client_cert_fp`. Duplicate header lines are
+-- comma-joined by net/http/parser.lua, which therefore fails the 64-hex check.
+--
 -- session.ip: for websocket/BOSH sessions prosody sets it from request.ip, which mod_http
 -- derives from X-Forwarded-For only when the TCP peer is in the global `trusted_proxies`
 -- (prosody plugins/mod_http.lua get_forwarded_connection_info, legacy X-Forwarded-For
@@ -28,6 +43,8 @@
 -- mod_bosh.lua: `ip = request.ip`. For direct c2s TCP it is the socket peer.
 --
 -- Prosody APIs used (prosody 13.0):
+--   module:hook_global("bosh-session" | "websocket-session", fn) -- request headers at
+--                                            -- session creation (see above)
 --   util.sasl.new(realm, profile)            -- profile.anonymous(sasl, username, realm)
 --   util.sasl.registerMechanism(name, backends, fn) -- same ANONYMOUS override as jitsi's
 --                                            -- mod_auth_jitsi-anonymous / mod_auth_token
@@ -66,6 +83,13 @@ if #trusted_nets == 0 then
     module:log("warn", "jitsi_trusted_prefixes is empty: no address-based room creation");
 end
 
+-- count a forwarded TLS client-certificate fingerprint as host authentication; off by
+-- default, so without the option nothing about the auth rules changes
+local client_cert_auth = module:get_option_boolean("jitsi_client_cert_auth", false);
+
+-- X-Client-Cert-Fp after net/http/server.lua handle_request (`k:gsub("-", "_")`)
+local client_cert_header = "x_client_cert_fp";
+
 local backend = module:get_option_string("jitsi_matrix_backend", "none");
 local userinfo_url = module:get_option_string("jitsi_matrix_userinfo_url");
 local server_name = module:get_option_string("jitsi_matrix_server_name");
@@ -96,6 +120,36 @@ local function is_trusted(session)
         if ip_util.match(addr, n.net, n.bits) then return true; end
     end
     return false;
+end
+
+-- 64 hex digits, case-insensitive. Empty, truncated, non-hex and comma-joined (two header
+-- lines, see above) values are all rejected, so a malformed header cannot authorise.
+local function is_fingerprint(value)
+    return type(value) == "string" and #value == 64 and value:match("^%x+$") ~= nil;
+end
+
+-- copy the forwarded fingerprint of a verifying TLS client certificate onto the session
+local function record_client_cert(event)
+    local request, session = event.request, event.session;
+    local fp = request and request.headers and request.headers[client_cert_header];
+    if fp == nil or fp == "" then return; end -- no certificate, or the placeholder was empty
+    if not is_fingerprint(fp) then
+        module:log("warn", "ignoring malformed client certificate fingerprint %q from %s",
+            tostring(fp):sub(1, 80), tostring(request.ip));
+        return;
+    end
+    session.jitsi_client_cert_fp = fp:lower();
+end
+
+if client_cert_auth then
+    module:hook_global("bosh-session", record_client_cert);
+    module:hook_global("websocket-session", record_client_cert);
+    module:log("info", "TLS client certificate auth enabled (header %s)", client_cert_header);
+end
+
+-- set by record_client_cert, i.e. only for a connection whose certificate caddy verified
+local function is_client_cert_host(session)
+    return client_cert_auth and session.jitsi_client_cert_fp ~= nil;
 end
 
 -- payload of a JWT, signature NOT checked (Element signs with the dummy key "notused";
@@ -152,7 +206,7 @@ function provider.delete_user() return nil; end
 function provider.get_sasl_handler(session)
     -- decided per SASL attempt, not cached: get_sasl_handler runs at <stream:features>,
     -- after mod_websocket/mod_bosh have set session.ip
-    if not is_trusted(session) and backend == "uvs" then
+    if not is_trusted(session) and not is_client_cert_host(session) and backend == "uvs" then
         return uvs_provider.get_sasl_handler(session);
     end
 
@@ -163,6 +217,16 @@ function provider.get_sasl_handler(session)
             session.auth_token = nil;
             pick_username(self, session, message);
             module:log("info", "room-creating session from trusted address %s", session.ip);
+            return true;
+        end
+
+        if is_client_cert_host(session) then
+            -- as on the address path: drop any URL token, no jitsi module may treat this
+            -- session as JWT-authenticated
+            session.auth_token = nil;
+            pick_username(self, session, message);
+            module:log("info", "room-creating session for client certificate %s (JID %s@%s)",
+                session.jitsi_client_cert_fp, tostring(self.username), host);
             return true;
         end
 

@@ -85,9 +85,9 @@ with lib;
             let src = "${cfg.rootDirectory}/system${key.path}"; in ''
               if ! [ -s ${lib.escapeShellArg src} ]; then
                 install -d -m 0755 -o 0 -g 0 "$(dirname ${lib.escapeShellArg src})"
-                ${pkgs.openssh}/bin/ssh-keygen -q -t ${lib.escapeShellArg key.type} -N "" -f ${lib.escapeShellArg src}
+                ${getExe' pkgs.openssh "ssh-keygen"} -q -t ${lib.escapeShellArg key.type} -N "" -f ${lib.escapeShellArg src}
               fi
-              [ -s ${lib.escapeShellArg "${src}.pub"} ] || ${pkgs.openssh}/bin/ssh-keygen -y -f ${lib.escapeShellArg src} > ${lib.escapeShellArg "${src}.pub"}
+              [ -s ${lib.escapeShellArg "${src}.pub"} ] || ${getExe' pkgs.openssh "ssh-keygen"} -y -f ${lib.escapeShellArg src} > ${lib.escapeShellArg "${src}.pub"}
               install -Dm 0400 -o 0 -g 0 ${lib.escapeShellArg src} ${lib.escapeShellArg key.path}
               install -Dm 0444 -o 0 -g 0 ${lib.escapeShellArg "${src}.pub"} ${lib.escapeShellArg "${key.path}.pub"}
             '')

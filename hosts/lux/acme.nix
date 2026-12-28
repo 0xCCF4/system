@@ -109,7 +109,7 @@ let
   # The label of a name in the challenge zone: the name without the domain, the apex `apex`.
   label = name: if name == domain then "apex" else removeSuffix ".${domain}" name;
 
-  carrier = "${pkgs.gnugrep}/bin/grep -qx 1 /sys/class/net/eth0/carrier";
+  carrier = "${getExe pkgs.gnugrep} -qx 1 /sys/class/net/eth0/carrier";
 
   # Seconds the container's postStart keeps trying to reach the machine transport and
   # start the orders there. machined registers a restarted container a moment later.
