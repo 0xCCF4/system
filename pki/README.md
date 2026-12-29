@@ -121,9 +121,15 @@ with `pk12util -W ""` when `p12PasswordFile` is null. Then:
 ```
 nix run .#agenix-rekey-sub -- rekey -a
 git -C external/private add secrets/host/<host>/mine-tls secrets/pki/client secrets/rekeyed
-# deploy <host>, then on it, as <user>:
-systemctl --user restart client-certs.service
+# deploy <host>; the switch reruns the import, check it on <host>, as <user>:
+systemctl --user status nssdb.service
 ```
+
+The import is the user unit `nssdb.service` (home/nssdb.nix, fed by
+home/clientCerts.nix). The rekeyed secrets' file names are its restart triggers
+(`mine.tls.clientCert.files.<user>.restartTriggers`), so the switch that deploys
+a renewed bundle reruns it, and it replaces the old certificate and key in the
+Firefox profiles and the shared `~/.pki/nssdb`. No manual restart is needed.
 
 Leaves enrolled before enroll took a user sit in the client ledger under the
 bare host name (`ignis`, `solis`). They stay valid until they expire, and
@@ -155,7 +161,7 @@ that reject OpenSSL 3's AES-256 default.
 
 On the phone: Settings -> Security -> Encryption & credentials -> Install a
 certificate -> VPN & app user certificate, pick the file and enter the
-password. Then pick the certificate in DAVx5.
+password. Then pick the certificate in the app that asks for it.
 
 `pki status` lists each CRL's next update and the newest generation of every
 name. It also lists each older generation that is still valid, so a renewal

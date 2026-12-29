@@ -125,7 +125,7 @@ in
           };
 
         jobs.daily = {
-          onCalendar = "daily";
+          onCalendar = mkDefault "daily";
           datasets = [ "pool/crypt/system/persist" ];
         };
 

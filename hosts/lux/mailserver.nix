@@ -62,10 +62,20 @@ with lib;
       # <name>.<domain>, no submission.
       readOnlyAccounts = attrNames config.mine.services.mailserver.readOnlyAccounts;
       readOnlyDomain = name: "${name}.${domain}";
+      # The hosts each account's password secret is encrypted for: lux (dovecot checks it),
+      # plus the hosts that log in with it. Only these get the plaintext; every other account
+      # stays lux-only. A shared secret has another identifier and path
+      # (shared:mailserver:<hosts>:…, secrets/shared/mailserver/<a+b>/), so add a host here
+      # only for an account it really submits with.
+      passwordSharedWith = {
+        # Vaultwarden runs on arca and submits as info@vault.<domain> (hosts/arca/vaultwarden.nix)
+        vaultwarden = [ "arca" ];
+      };
+      passwordHosts = name: [ "lux" ] ++ (passwordSharedWith.${name} or [ ]);
       passwordIdentifier = name: noxa.lib.secrets.computeIdentifier {
         module = "mailserver";
         ident = "${name}-password";
-        hosts = [ "lux" ];
+        hosts = passwordHosts name;
       };
       passwordMountPoint = name: "/run/secrets/mailserver-${name}-password";
 
@@ -134,7 +144,7 @@ with lib;
         (name: {
           ident = "${name}-password";
           module = "mailserver";
-          hosts = [ "lux" ];
+          hosts = passwordHosts name;
           generator.script = "alnum";
         })
         passwordAccounts ++ [

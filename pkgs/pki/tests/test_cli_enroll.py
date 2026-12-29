@@ -173,7 +173,7 @@ def test_enroll_prints_the_next_steps(fakes, capsys):
     assert "nix run .#agenix-rekey-sub -- rekey -a" in out
     assert "git -C external/private add secrets/host/ignis/mine-tls secrets/pki/client secrets/rekeyed" in out
     assert "deploy ignis" in out
-    assert "on ignis, as mx: systemctl --user restart client-certs.service" in out
+    assert "on ignis, as mx: systemctl --user status nssdb.service" in out
     assert "note:" not in out
 
 
@@ -353,7 +353,7 @@ def test_enroll_phone_serves_a_password_protected_p12_once(phone, capsys, tmp_pa
     assert "<QR http://192.168.178.23:47321/TOKEN/pixel.p12>" in out
     assert "abcd-efgh-jkmn-pqrs" in out
     assert "VPN & app user certificate" in out
-    assert "DAVx5" in out
+    assert "pick the certificate in the app" in out
     assert "sudo nft add rule" in out and "tcp dport 47321 accept" in out
 
     # the only new files are the public ones under the client CA

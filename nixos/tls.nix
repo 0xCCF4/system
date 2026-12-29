@@ -26,9 +26,10 @@ let
     p12File = "client-${user}-p12";
   };
 
-  secretPath = ident: config.age.secrets.${
+  secret = ident: config.age.secrets.${
     noxa.lib.secrets.computeIdentifier { inherit ident module; }
-  }.path;
+  };
+  secretPath = ident: (secret ident).path;
 
   # Paths, not contents: strings, because `types.path` would copy the secret
   # into the Nix store.
@@ -60,19 +61,33 @@ in
             clients that take a PEM chain (vdirsyncer, Newsboat, the vota CLI).
           '';
           keyFile = file "PEM file: the private key of `chainFile`.";
+          restartTriggers = mkOption {
+            type = types.listOf types.str;
+            description = ''
+              The names of the three secrets' rekeyed files, for the `restartTriggers`
+              (`X-Restart-Triggers`) of the units that read the certificate (e.g.
+              `nssdb.service`, home/clientCerts.nix), so a renewal
+              reaches them on the switch. agenix-rekey names a rekeyed file after a hash of
+              the host key and the secret's content: the name changes exactly with that
+              secret (the store directory around it with any secret of the host).
+            '';
+          };
           p12File = file ''
-            PKCS#12 bundle for the browser import: leaf, intermediate and key.
+            PKCS#12 bundle for the NSS import (`nssdb.service`, home/clientCerts.nix):
+            leaf, intermediate and key.
             The intermediate is required, otherwise Firefox never offers the
             leaf, so the import refuses a leaf-only bundle.
           '';
         };
       });
       readOnly = true;
-      default = genAttrs cfg.users (user: mapAttrs (_: secretPath) (idents user));
+      default = genAttrs cfg.users (user: mapAttrs (_: secretPath) (idents user) // {
+        restartTriggers = map (ident: baseNameOf (toString (secret ident).file)) (attrValues (idents user));
+      });
       defaultText = literalMD ''
         for each user in `users`: `{ chainFile; keyFile; p12File; }`, the paths
         of the agenix secrets `client-<user>-chain`, `client-<user>-key` and
-        `client-<user>-p12` of module `mine.tls`
+        `client-<user>-p12` of module `mine.tls`, and `restartTriggers`, their rekeyed files
       '';
       description = ''
         The decrypted certificate files of each user in `users`, keyed by user.

@@ -213,9 +213,6 @@ in
           # miniflux -> internet (feed fetching, IPv4 through the NAT64)
           iifname == "ve-miniflux" oifname == "wan" tcp dport { 80, 443 } accept
 
-          # vaultwarden -> mailserver (submission)
-          iifname == "ve-vaultwarden" oifname == "ve-mailserver" tcp dport 465 accept
-
           ${lib.optionalString (with config.mine.services.jitsi; restrictRoomCreation && matrixAuth.enable) ''
             # jitsi (prosody) -> synapse: checks Element's OpenID tokens (who may open rooms)
             iifname == "ve-jitsi" oifname == "ve-mtx-syn" ip6 daddr ${config.containers.mtx-syn.localAddress6} tcp dport 8008 accept

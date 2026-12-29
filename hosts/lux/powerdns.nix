@@ -120,8 +120,6 @@ with lib;
       tsigKeySecret = config.age.secrets.${tsigKeySecretIdentifier};
       tsigKeyName = "${domain}.${config.mine.info.public.ipv4}";
 
-      acmeContainers = config.mine.acme.containers;
-
       secondaries = config.mine.services.powerdns.secondaries;
 
       mailBackup = config.mine.services.powerdns.mailBackup;
@@ -187,10 +185,8 @@ with lib;
             A = [ config.mine.info.public.ipv4 ];
             AAAA = [ config.containers.caddy.localAddress6 ];
           };
-          vault = {
-            A = [ config.mine.info.public.ipv4 ];
-            AAAA = [ config.containers.caddy.localAddress6 ];
-          };
+          # Vaultwarden on arca (hosts/arca/vaultwarden.nix)
+          vault.A = [ self.nixosConfigurations.arca.config.mine.services.vaultwarden.lanAddress ];
           poll = {
             A = [ config.mine.info.public.ipv4 ];
             AAAA = [ config.containers.caddy.localAddress6 ];
@@ -433,7 +429,7 @@ with lib;
                 file "${z.hostPath}/zone";
               };
             '')
-            (attrValues acmeContainers);
+            (attrValues config.mine.acme.zones);
 
           services.powerdns = {
             enable = true;

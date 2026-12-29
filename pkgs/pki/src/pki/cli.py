@@ -694,7 +694,7 @@ def cmd_enroll(args: argparse.Namespace) -> int:
     print(f"  1. {REKEY_COMMAND}")
     print(f"  2. git -C external/private add {secret_dir} {pki_dir} secrets/rekeyed")
     print(f"  3. deploy {host}")
-    print(f"  4. on {host}, as {user}: systemctl --user restart client-certs.service")
+    print(f"  4. the switch reruns the import; on {host}, as {user}: systemctl --user status nssdb.service")
 
     # Before enroll took a user, the leaf of a host was recorded under the bare
     # host name. Point at it once the per-user one exists, so it gets revoked
@@ -775,7 +775,7 @@ def cmd_enroll_phone(args: argparse.Namespace) -> int:
     print("  1. scan the code and download the file")
     print("  2. Settings -> Security -> Encryption & credentials -> Install a certificate")
     print(f"     -> VPN & app user certificate, pick {filename}, enter the password above")
-    print("  3. in DAVx5, pick the certificate in the account's client certificate setting")
+    print("  3. pick the certificate in the app that asks for it")
     print(
         f"The phone must reach port {server.port} here: open it in the firewall first, e.g. "
         f"`sudo nft add rule inet nixos-fw input-allow ip saddr 192.168.0.0/16 tcp dport {server.port} accept`."

@@ -16,7 +16,9 @@ let
   # The resolver of the microVMs: a microVM (mine.vm.dnsGuest), or the host (ula.dnsAddress)
   dnsGuest = cfg.dnsGuest;
   resolverAddress = if dnsGuest == null then ula.dnsAddress else ula.addresses.${dnsGuest};
-  dnsClientTaps = map (name: cfg.guests.${name}.tap) (filter (name: name != dnsGuest) (attrNames cfg.guests));
+  # the microVMs that resolve names through the resolver (mine.vm.guests.<name>.dns)
+  usesDns = name: name != dnsGuest && cfg.guests.${name}.dns;
+  dnsClientTaps = map (name: cfg.guests.${name}.tap) (filter usesDns (attrNames cfg.guests));
   set = items: "{ ${concatMapStringsSep ", " (item: ''"${item}"'') items} }";
 
   # special members of mine.vm.networks
@@ -86,7 +88,7 @@ let
       '' else ''
         # ${name}: no access to the host
         iifname "${guest.tap}" icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, packet-too-big, destination-unreachable } accept
-        ${optionalString (dnsGuest == null) ''iifname "${guest.tap}" ip6 daddr ${ula.dnsAddress} meta l4proto { tcp, udp } th dport 53 accept''}
+        ${optionalString (dnsGuest == null && usesDns name) ''iifname "${guest.tap}" ip6 daddr ${ula.dnsAddress} meta l4proto { tcp, udp } th dport 53 accept''}
         # policy drop
       '')
     cfg.guests);
@@ -116,7 +118,7 @@ let
         # ${name}: only to ${concatStringsSep ", " guest.internetAllow} through the NAT64 (internetAllow), and only the replies
         iifname "${guest.tap}" oifname "${nat64.interface}" ip6 daddr { ${concatMapStringsSep ", " toNat64 guest.internetAllow} } accept
         iifname "${nat64.interface}" oifname "${guest.tap}" ct state established,related accept
-      '' + optionalString (dnsGuest != null && name != dnsGuest) ''
+      '' + optionalString (dnsGuest != null && usesDns name) ''
         # ${name}: DNS to the resolver microVM (mine.vm.dnsGuest), and its answers
         iifname "${guest.tap}" oifname "${cfg.guests.${dnsGuest}.tap}" ip6 daddr ${resolverAddress} meta l4proto { tcp, udp } th dport 53 accept
         iifname "${cfg.guests.${dnsGuest}.tap}" oifname "${guest.tap}" ip6 saddr ${resolverAddress} meta l4proto { tcp, udp } th sport 53 ct state established accept
@@ -143,9 +145,9 @@ let
     '' else ''
       # ${name}: not reachable from the host
       # answers to the DNS queries of the microVM
-      oifname "${guest.tap}" meta l4proto != ipv6-icmp ip6 saddr != { ${ula.hostAddress}${optionalString (dnsGuest == null) ", ${ula.dnsAddress}"} } drop
+      oifname "${guest.tap}" meta l4proto != ipv6-icmp ip6 saddr != { ${ula.hostAddress}${optionalString (dnsGuest == null && usesDns name) ", ${ula.dnsAddress}"} } drop
       oifname "${guest.tap}" meta l4proto != ipv6-icmp ip6 daddr != ${ula.addresses.${name}} drop
-      ${optionalString (dnsGuest == null) ''oifname "${guest.tap}" ip6 saddr ${ula.dnsAddress} meta l4proto { tcp, udp } th sport 53 ct state established accept''}
+      ${optionalString (dnsGuest == null && usesDns name) ''oifname "${guest.tap}" ip6 saddr ${ula.dnsAddress} meta l4proto { tcp, udp } th sport 53 ct state established accept''}
       oifname "${guest.tap}" icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, packet-too-big, destination-unreachable, time-exceeded, parameter-problem } accept
     ''))
     cfg.guests);
@@ -178,6 +180,17 @@ in
               in
               "02:7a:${concatMapStringsSep ":" (i: substring (i * 2) 2 hash) (range 0 3)}";
             description = "MAC address of the microVM's interface.";
+          };
+
+          dns = mkOption {
+            type = bool;
+            default = true;
+            description = ''
+              Whether the microVM resolves names through the microVMs' resolver (the host's
+              unbound on `mine.guestUla.dnsAddress`, or `mine.vm.dnsGuest`). Off for a microVM
+              that needs no names, or has them in `networking.hosts`: DNS would otherwise be
+              a way out of it, queries carry data to any authoritative server.
+            '';
           };
 
           internetAllow = mkOption {
@@ -313,11 +326,18 @@ in
         (name: guest: nameValuePair "20-microvm-${name}" {
           matchConfig.Name = guest.tap;
           addresses = [
-            { Address = "${ula.hostAddress}/128"; }
+            # no DAD: only the host and the guest are on the link, and a tentative address
+            # can't be the route's PreferredSource
+            { Address = "${ula.hostAddress}/128"; DuplicateAddressDetection = "none"; }
           ]
           # the DNS resolver of the microVMs, unless a microVM is (mine.vm.dnsGuest)
-          ++ optional (dnsGuest == null) { Address = "${ula.dnsAddress}/128"; };
-          routes = [{ Destination = "${ula.addresses.${name}}/128"; }];
+          ++ optional (dnsGuest == null && usesDns name) { Address = "${ula.dnsAddress}/128"; };
+          # the host's connections to the guest come from hostAddress (its next hop, the
+          # address the guests trust, e.g. as proxy), else the kernel may pick dnsAddress
+          routes = [{
+            Destination = "${ula.addresses.${name}}/128";
+            PreferredSource = ula.hostAddress;
+          }];
         })
         cfg.guests;
     };
@@ -354,7 +374,7 @@ in
         allowedUDPPorts = [ 53 ];
         allowedTCPPorts = [ 53 ];
       })
-      cfg.guests);
+      (filterAttrs (name: _: usesDns name) cfg.guests));
 
     networking.nftables.enable = true;
     networking.nftables.tables.microvm-guests-arp = {
@@ -472,8 +492,9 @@ in
               RestartSec = "5s";
             };
           };
+          # without DNS (dns = false) no resolver: every lookup fails at once (::1 refuses)
           services.unbound = {
-            enable = true;
+            enable = name == dnsGuest || guest.dns;
             resolveLocalQueries = false;
             settings = {
               server = {

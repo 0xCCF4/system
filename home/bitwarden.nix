@@ -9,7 +9,35 @@ with lib;
 let
   cfg = config.home.mine.bitwarden;
   isWorkstation = mineSelf.lib.evalMissingOption osConfig "mine.presets.isWorkstation" false;
-  serverUrl = "https://${mineSelf.nixosConfigurations.lux.config.mine.services.caddyProxy.routes.vaultwarden.public.domain}";
+  serverUrl = "https://${mineSelf.nixosConfigurations.arca.config.mine.services.vaultwarden.domain}";
+
+  hostCert = osConfig.mine.tls.clientCert.files.${config.home.username} or null;
+  rbwClientCert = "/run/user/${toString osConfig.users.users.${config.home.username}.uid}/rbw-client-cert.pem";
+
+  # bw has no client-certificate option, but its requests go through node-fetch v2 without
+  # an agent (unless a proxy is set), so through Node's https.globalAgent: a preload gives
+  # that agent the certificate and key (chain and key files, read when bw starts).
+  bwClientCertPreload = pkgs.writeText "bw-client-cert.js" ''
+    const https = require("https");
+    const fs = require("fs");
+    https.globalAgent.options.cert = fs.readFileSync(process.env.BW_CLIENT_CERT_CHAIN);
+    https.globalAgent.options.key = fs.readFileSync(process.env.BW_CLIENT_CERT_KEY);
+  '';
+  bitwardenCli =
+    if hostCert == null then pkgs.bitwarden-cli
+    else
+      pkgs.symlinkJoin {
+        name = "bitwarden-cli-client-cert";
+        paths = [ pkgs.bitwarden-cli ];
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postBuild = ''
+          wrapProgram $out/bin/bw \
+            --set BW_CLIENT_CERT_CHAIN ${escapeShellArg hostCert.chainFile} \
+            --set BW_CLIENT_CERT_KEY ${escapeShellArg hostCert.keyFile} \
+            --prefix NODE_OPTIONS " " "--require=${bwClientCertPreload}"
+        '';
+        inherit (pkgs.bitwarden-cli) meta;
+      };
 
   # rbw's local vault cache. Entry metadata is plaintext JSON with the secrets
   # encrypted, so whether an entry *has* a TOTP secret can be read without
@@ -140,12 +168,36 @@ in
 
   config = mkIf cfg.enable {
     programs.rbw.enable = true;
+    # the desktop app (Electron) sends the first matching client certificate of the shared
+    # NSS database, it can't pick one itself (home/clientCerts.nix)
+    home.mine.clientCerts.sharedDb = mkDefault (hostCert != null);
 
-    xdg.configFile."rbw/config.json".text = builtins.toJSON {
+    xdg.configFile."rbw/config.json".text = builtins.toJSON ({
       email = cfg.email;
       base_url = serverUrl;
       pinentry = getExe pkgs.pinentry-rofi;
       lock_timeout = 3600;
+    } // optionalAttrs (hostCert != null) {
+      client_cert_path = rbwClientCert;
+    });
+
+    systemd.user.services.rbw-client-cert = mkIf (hostCert != null) {
+      Unit = {
+        Description = "rbw's TLS client certificate (key and chain in one PEM)";
+        X-Restart-Triggers = hostCert.restartTriggers;
+      };
+      Install.WantedBy = [ "default.target" ];
+      Service = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        UMask = "0077";
+        ExecStart = "${pkgs.writeShellScript "rbw-client-cert" ''
+          set -eu
+          ${getExe' pkgs.coreutils "cat"} ${escapeShellArg hostCert.keyFile} ${escapeShellArg hostCert.chainFile} > ${rbwClientCert}.tmp
+          ${getExe' pkgs.coreutils "mv"} -f ${rbwClientCert}.tmp ${rbwClientCert}
+        ''}";
+        ExecStop = "${getExe' pkgs.coreutils "rm"} -f ${rbwClientCert}";
+      };
     };
 
     home.mine.persistence.data.directories = [
@@ -154,7 +206,7 @@ in
     ];
 
     home.packages = [
-      pkgs.bitwarden-cli
+      bitwardenCli
       pkgs.bitwarden-desktop
       rbwPicker
     ];

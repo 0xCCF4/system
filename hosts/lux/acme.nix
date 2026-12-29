@@ -16,10 +16,15 @@
 # - the certificate state persisted in /persist/data/acme/<c>, the forward rule
 #   container -> ns1 for lego's checks, and the first order once the container's network
 #   is up.
+#
+# Other hosts (`mine.acme.remotes`, e.g. arca) get a challenge zone the same way; their lego
+# writes it over SSH (cloud-admin) as the user acme-<host>, through a noxa SSH grant
+# (ssh.grants on that host) whose forced commands run only the zone script on that one zone.
 { lib
 , self
 , config
 , pkgs
+, noxa
 , ...
 }:
 with lib;
@@ -34,6 +39,11 @@ let
   # lego exec provider: `<script> present|cleanup <fqdn> <value>`, fqdn absolute (with the
   # trailing dot), after following the _acme-challenge CNAME. `init` writes the empty
   # zone (only the SOA and NS) if there is none. ACME_ZONE_DIR overrides the directory.
+  # Limits of a challenge zone: TXT values are 43 characters (some slack), and a handful of
+  # names are in flight at a time.
+  maxValueLength = 64;
+  maxRecords = 50;
+
   mkScript = name: zone: dir: pkgs.writeShellApplication {
     name = "acme-zone-${name}";
     runtimeInputs = [ pkgs.coreutils pkgs.util-linux pkgs.gnugrep ];
@@ -75,25 +85,51 @@ let
         exit 2
       fi
       fqdn=$2 value=$3
-      # only names in this zone, and nothing that could break out of the zone file
+      # Only names in this zone, and nothing that could break out of the zone file. The
+      # callers may be other hosts (mine.acme.remotes): every check is on this side.
       case "$fqdn" in
         *[!A-Za-z0-9._-]*) echo "refusing fqdn $fqdn" >&2; exit 1 ;;
         "$zone" | *."$zone") ;;
         *) echo "$fqdn is not in $zone" >&2; exit 1 ;;
       esac
+      # a valid DNS name, or the zone stops loading: at most 253 characters, labels of
+      # 1-63 characters, none starting with `-` (which grep would also take for an option)
+      name=''${fqdn%.}
+      if [ "''${#name}" -gt 253 ]; then echo "refusing fqdn $fqdn: too long" >&2; exit 1; fi
+      IFS=. read -r -a labels <<< "$name"
+      for label in "''${labels[@]}"; do
+        case "$label" in
+          "" | -* | *[!A-Za-z0-9_-]*) echo "refusing fqdn $fqdn: bad label '$label'" >&2; exit 1 ;;
+        esac
+        if [ "''${#label}" -gt 63 ]; then echo "refusing fqdn $fqdn: label too long" >&2; exit 1; fi
+      done
+      # an ACME key authorization digest: base64url, 43 characters
       case "$value" in
         "" | *[!A-Za-z0-9_-]*) echo "refusing value $value" >&2; exit 1 ;;
       esac
+      if [ "''${#value}" -gt ${toString maxValueLength} ]; then echo "refusing value: too long" >&2; exit 1; fi
 
       exec 9>"$dir/lock"
-      flock 9
+      # bounded: callers piling up behind a held lock give up instead of waiting forever
+      if ! flock -w 30 9; then echo "zone $zone busy, try again" >&2; exit 1; fi
       touch "$dir/records"
       case "$mode" in
         present)
-          grep -qxF "$fqdn $value" "$dir/records" || printf '%s %s\n' "$fqdn" "$value" >> "$dir/records"
+          if ! grep -qxF -e "$fqdn $value" "$dir/records"; then
+            # lego only keeps a few challenges at a time; a bound against filling /run
+            if [ "$(wc -l < "$dir/records")" -ge ${toString maxRecords} ]; then
+              echo "zone $zone has ${toString maxRecords} records already, refusing more" >&2
+              exit 1
+            fi
+            printf '%s %s\n' "$fqdn" "$value" >> "$dir/records"
+          fi
           ;;
         cleanup)
-          grep -vxF "$fqdn $value" "$dir/records" > "$dir/records.tmp" || true
+          # exit 1 only means no lines are left; anything else is an error, and must not
+          # replace the records with an empty file
+          rc=0
+          grep -vxF -e "$fqdn $value" "$dir/records" > "$dir/records.tmp" || rc=$?
+          if [ "$rc" -gt 1 ]; then rm -f "$dir/records.tmp"; exit 1; fi
           mv -f "$dir/records.tmp" "$dir/records"
           ;;
         *) echo "unknown mode $mode" >&2; exit 2 ;;
@@ -106,6 +142,41 @@ let
   # security.acme.certs (declared through `certs` or set inside the container).
   certNames = name: concatMap (cert: [ cert.domain ] ++ cert.extraDomainNames)
     (attrValues config.containers.${name}.config.security.acme.certs);
+  # ... and of every challenge zone (containers and remotes)
+  zoneNames = name: if cfg.containers ? ${name} then certNames name else cfg.remotes.${name}.names;
+
+  # The PowerDNS side of a challenge zone (containers and remotes alike): the zone
+  # directory read-only in the PowerDNS container, reloaded on every change.
+  pdnsZone = name: zcfg: {
+    powerdns.bindMounts."acme-zone-${name}" = {
+      hostPath = zcfg.hostPath;
+      mountPoint = zcfg.hostPath;
+      isReadOnly = true;
+    };
+    powerdns.config = { pkgs, ... }: {
+      # Reload the zone and purge it from pdns' caches as soon as the file is
+      # replaced.
+      systemd.services."acme-zone-reload-${name}" = {
+        description = "Reload ACME challenge zone ${zcfg.zone} on change";
+        after = [ "pdns.service" ];
+        bindsTo = [ "pdns.service" ];
+        wantedBy = [ "pdns.service" ];
+        serviceConfig = {
+          Restart = "always";
+          RestartSec = 2;
+        };
+        path = [ pkgs.inotify-tools pkgs.pdns ];
+        script = ''
+          inotifywait -m -q -e moved_to -e close_write --format '%f' ${zcfg.hostPath} |
+            while read -r file; do
+              [ "$file" = zone ] || continue
+              pdns_control --socket-dir=/run/pdns bind-reload-now ${zcfg.zone} || true
+              pdns_control --socket-dir=/run/pdns purge '${zcfg.zone}$' || true
+            done
+        '';
+      };
+    };
+  };
   # The label of a name in the challenge zone: the name without the domain, the apex `apex`.
   label = name: if name == domain then "apex" else removeSuffix ".${domain}" name;
 
@@ -316,6 +387,56 @@ in
       }));
     };
 
+    remotes = mkOption {
+      default = { };
+      description = ''
+        Other hosts of the fleet that get certificates for names in the domain through
+        DNS-01, with lego on that host. Each gets a challenge zone `<host>._acme.<domain>` like
+        a container, written over SSH (cloud-admin) by the user `acme-<host>`. The host grants
+        itself that login with a noxa SSH grant (`ssh.grants`, to.user = `user`), whose forced
+        commands only run the zone script (`present`/`cleanup`).
+      '';
+      type = types.attrsOf (types.submodule ({ name, config, ... }: {
+        options = {
+          names = mkOption {
+            type = types.listOf types.str;
+            description = "The names the host's certificates cover.";
+          };
+          zone = mkOption {
+            type = types.str;
+            readOnly = true;
+            default = "${name}._acme.${domain}";
+            description = "The host's challenge zone, without the trailing dot.";
+          };
+          hostPath = mkOption {
+            type = types.str;
+            readOnly = true;
+            default = "/run/acme-zones/${name}";
+            description = "The zone directory on lux, and in the PowerDNS container.";
+          };
+          user = mkOption {
+            type = types.str;
+            readOnly = true;
+            default = "acme-${name}";
+            description = "The user on lux the host's lego logs in as.";
+          };
+          script = mkOption {
+            type = types.package;
+            readOnly = true;
+            default = mkScript name config.zone config.hostPath;
+            defaultText = literalExpression "acme-zone-<host>";
+            description = "The zone script, run on lux by the forced command.";
+          };
+        };
+      }));
+    };
+
+    zones = mkOption {
+      type = types.attrsOf types.attrs;
+      readOnly = true;
+      description = "Every challenge zone (containers and remotes): `zone` and `hostPath`, for hosts/lux/powerdns.nix.";
+    };
+
     challengeRecords = mkOption {
       type = types.attrsOf types.attrs;
       readOnly = true;
@@ -328,33 +449,80 @@ in
 
   config = mkMerge [
     {
+      # arca (hosts/arca/vaultwarden.nix): the names of its own security.acme.certs
+      mine.acme.remotes.arca.names = concatMap (cert: [ cert.domain ] ++ cert.extraDomainNames)
+        (attrValues self.nixosConfigurations.arca.config.security.acme.certs);
+
+      mine.acme.zones =mapAttrs (_: z: { inherit (z) zone hostPath; }) (cfg.containers // cfg.remotes);
+
       mine.acme.challengeRecords =
         # the challenge zones, unsigned (no DS); _acme has no records of its own
-        { _acme.subdomains = mapAttrs (_: _: { NS = [ "ns1.${domain}." ]; }) cfg.containers; }
+        { _acme.subdomains = mapAttrs (_: _: { NS = [ "ns1.${domain}." ]; }) cfg.zones; }
         // listToAttrs (concatLists (mapAttrsToList
-          (name: ccfg: map
+          (name: zcfg: map
             (certName: nameValuePair
               (if certName == domain then "_acme-challenge" else "_acme-challenge.${label certName}")
-              { CNAME = [ "${label certName}.${ccfg.zone}." ]; })
-            (certNames name))
-          cfg.containers));
-    }
+              { CNAME = [ "${label certName}.${zcfg.zone}." ]; })
+            (zoneNames name))
+          cfg.zones));
 
-    (mkIf (cfg.containers != { }) {
       assertions = concatLists
         (mapAttrsToList
           (name: _: map
             (certName: {
               assertion = certName == domain || hasSuffix ".${domain}" certName;
-              message = "mine.acme: certificate name ${certName} of container ${name} is not in ${domain}, the zone lux serves.";
+              message = "mine.acme: certificate name ${certName} of ${name} is not in ${domain}, the zone lux serves.";
             })
-            (certNames name))
-          cfg.containers)
-      ++ [{
-        assertion = let all = concatMap certNames (attrNames cfg.containers); in length all == length (unique all);
-        message = "mine.acme: a name is in the certificates of two containers; its _acme-challenge CNAME can only point to one zone.";
-      }];
+            (zoneNames name))
+          cfg.zones)
+      ++ [
+        {
+          assertion = let all = concatMap zoneNames (attrNames cfg.zones); in length all == length (unique all);
+          message = "mine.acme: a name is in the certificates of two containers or hosts; its _acme-challenge CNAME can only point to one zone.";
+        }
+        {
+          assertion = all (name: !(cfg.containers ? ${name})) (attrNames cfg.remotes);
+          message = "mine.acme: a remote host and a container share a name, their challenge zones would collide.";
+        }
+      ];
+    }
 
+    (mkIf (cfg.remotes != { }) {
+      # The empty zone before PowerDNS starts (as for the containers), owned by the user the
+      # remote host writes it as
+      systemd.services = mapAttrs'
+        (name: rcfg: nameValuePair "acme-zone-${name}" {
+          description = "Empty ACME challenge zone ${rcfg.zone}";
+          wantedBy = [ "multi-user.target" "container@powerdns.service" ];
+          before = [ "container@powerdns.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          script = ''
+            install -d -m 0755 -o ${rcfg.user} -g ${rcfg.user} ${rcfg.hostPath}
+            ${pkgs.util-linux}/bin/runuser -u ${rcfg.user} -- ${getExe rcfg.script} init
+          '';
+        })
+        cfg.remotes;
+
+      # The user the remote host logs in as. Its key comes from the host's noxa SSH grant
+      # (ssh.grants.acme-lux on arca, hosts/arca/vaultwarden.nix): restricted, from= its ULA,
+      # forced to noxa's command wrapper, which only runs `present`/`cleanup` of this zone.
+      users.groups = mapAttrs' (_: rcfg: nameValuePair rcfg.user { }) cfg.remotes;
+      users.users = mapAttrs'
+        (_: rcfg: nameValuePair rcfg.user {
+          isSystemUser = true;
+          group = rcfg.user;
+          # sshd runs the forced command through the login shell
+          shell = pkgs.bash;
+        })
+        cfg.remotes;
+
+      containers = mkMerge (mapAttrsToList pdnsZone cfg.remotes);
+    })
+
+    (mkIf (cfg.containers != { }) {
       # The directory and an empty zone before either container starts (the bind backend
       # rejects a zone whose file is missing). Wanted, not required: a failure here must
       # never keep ns1 from starting, it only costs this one zone.
@@ -415,36 +583,7 @@ in
             };
             config = containerModule name ccfg;
           };
-
-          powerdns.bindMounts."acme-zone-${name}" = {
-            hostPath = ccfg.hostPath;
-            mountPoint = ccfg.hostPath;
-            isReadOnly = true;
-          };
-          powerdns.config = { pkgs, ... }: {
-            # Reload the zone and purge it from pdns' caches as soon as the file is
-            # replaced.
-            systemd.services."acme-zone-reload-${name}" = {
-              description = "Reload ACME challenge zone ${ccfg.zone} on change";
-              after = [ "pdns.service" ];
-              bindsTo = [ "pdns.service" ];
-              wantedBy = [ "pdns.service" ];
-              serviceConfig = {
-                Restart = "always";
-                RestartSec = 2;
-              };
-              path = [ pkgs.inotify-tools pkgs.pdns ];
-              script = ''
-                inotifywait -m -q -e moved_to -e close_write --format '%f' ${ccfg.hostPath} |
-                  while read -r file; do
-                    [ "$file" = zone ] || continue
-                    pdns_control --socket-dir=/run/pdns bind-reload-now ${ccfg.zone} || true
-                    pdns_control --socket-dir=/run/pdns purge '${ccfg.zone}$' || true
-                  done
-              '';
-            };
-          };
-        })
+        } // pdnsZone name ccfg)
         cfg.containers);
     })
   ];
