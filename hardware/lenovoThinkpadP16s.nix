@@ -29,9 +29,7 @@ with lib;
   ];
 
   # Drivers
-  hardware.logitech.wireless.enable = true;
   programs.solaar.enable = true;
-  services.udev.packages = with pkgs; [ logitech-udev-rules ];
   boot.initrd.availableKernelModules = [
     "nvme"
     "xhci_pci"

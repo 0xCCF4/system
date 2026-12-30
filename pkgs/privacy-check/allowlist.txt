@@ -4,6 +4,7 @@
 
 # public resolvers and registries
 9.9.9.9
+2620:fe::fe
 81.91.160.0
 2a02:568::
 

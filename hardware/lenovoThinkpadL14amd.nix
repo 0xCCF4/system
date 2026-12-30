@@ -30,6 +30,7 @@ with lib;
   ];
 
   # Drivers
+  programs.solaar.enable = true;
   boot.initrd.availableKernelModules = [
     "nvme"
     "xhci_pci"

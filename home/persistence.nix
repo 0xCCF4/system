@@ -86,9 +86,14 @@ with builtins;
           ".local/share/keyrings"
         ])
       ];
-      home.mine.persistence.cache.directories = mkIf cfg.defaultRust [
-        ".cargo"
-        ".rustup"
+      home.mine.persistence.cache.directories = mkMerge [
+        (mkIf cfg.defaultRust [
+          ".cargo"
+          ".rustup"
+        ])
+        (mkIf osConfig.programs.solaar.enable [
+          ".config/solaar"
+        ])
       ];
 
       home.persistence."${osConfig.mine.persistence.dataDirectory}" = {

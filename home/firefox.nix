@@ -30,6 +30,10 @@ with lib;
       # enforced by Firefox, not changeable in about:config
       policies.DisableTelemetry = true; # all telemetry
       policies.DisableFirefoxStudies = true; # no studies/experiments (Normandy, Nimbus)
+      # HTTPS-only exception for the captive portal check: plain HTTP, so a portal can redirect it to its login page
+      policies.HttpAllowlist = mkIf (osConfig.mine.connectivityCheck.host or null != null) [
+        "http://${osConfig.mine.connectivityCheck.host}"
+      ];
 
       # Extensions installed via enterprise policy, fetched from addons.mozilla.org.
       policies.ExtensionSettings =

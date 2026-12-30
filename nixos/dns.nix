@@ -170,6 +170,65 @@ with lib;
             };
           };
         };
+
+      # # dnscrypt-proxy can hang with its sockets still open: systemd sees a running process,
+      # # Restart= never triggers and all DNS is dead. Ask it for real; restart it when it stays
+      # # silent although its upstream answers
+      # systemd.services.dnscrypt-proxy-health = mkIf config.services.dnscrypt-proxy.enable {
+      #   description = "Restart dnscrypt-proxy when it stops answering";
+      #   after = [ "dnscrypt-proxy.service" ];
+      #   path = [ pkgs.dnsutils config.systemd.package ];
+      #   serviceConfig = {
+      #     Type = "oneshot";
+      #     # not while it is stopped on purpose
+      #     ExecCondition = "${getExe' config.systemd.package "systemctl"} is-active --quiet dnscrypt-proxy.service";
+      #     TimeoutStartSec = "5min";
+      #     NoNewPrivileges = true;
+      #     PrivateTmp = true;
+      #     ProtectHome = true;
+      #     ProtectSystem = "strict";
+      #   };
+      #   script = ''
+      #     # dig only fails without a reply: NXDOMAIN and SERVFAIL count as alive
+      #     answers() { dig +tries=1 "$@" > /dev/null 2>&1; }
+
+      #     proxy_answers() {
+      #       local listener
+      #       for listener in ${escapeShellArgs config.mine.dns.upstreamResolvers}; do
+      #         # random name: a cached answer would hide a stuck upstream path;
+      #         # longer than the proxy's own upstream timeout (5s)
+      #         answers +time=7 "@''${listener%@*}" -p "''${listener##*@}" "health-$RANDOM$RANDOM.quad9.net" A || return 1
+      #       done
+      #     }
+
+      #     upstream_answers() {
+      #       local server
+      #       for server in 9.9.9.9 2620:fe::fe; do
+      #         answers +time=3 "@$server" -p 8443 2.dnscrypt-cert.quad9.net TXT && return 0
+      #       done
+      #       return 1
+      #     }
+
+      #     for _ in 1 2 3; do
+      #       if proxy_answers; then exit 0; fi
+      #       sleep 10
+      #     done
+      #     if ! upstream_answers; then
+      #       echo "dnscrypt-proxy does not answer, but neither does its upstream: offline, not restarting"
+      #       exit 0
+      #     fi
+      #     echo "<3>dnscrypt-proxy does not answer although its upstream does: restarting it"
+      #     systemctl try-restart dnscrypt-proxy.service
+      #   '';
+      # };
+      # systemd.timers.dnscrypt-proxy-health = mkIf config.services.dnscrypt-proxy.enable {
+      #   wantedBy = [ "timers.target" ];
+      #   timerConfig = {
+      #     OnActiveSec = "2min";
+      #     OnUnitInactiveSec = "1min";
+      #     AccuracySec = "10s";
+      #   };
+      # };
     }
   ]);
 }
