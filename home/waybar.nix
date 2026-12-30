@@ -137,6 +137,30 @@ in
       };
     };
 
+    logitechTile = {
+      enable = mkOption {
+        type = bool;
+        default = osConfig.programs.solaar.enable;
+        defaultText = literalExpression "osConfig.programs.solaar.enable";
+        description = ''
+          Show a tile while the battery of a Logitech device is low, read with
+          solaar. Hidden otherwise, and while the device charges.
+        '';
+      };
+
+      warning = mkOption {
+        type = int;
+        default = 20;
+        description = "Logitech tile: capacity (%) at or below this shows the tile in yellow (warning).";
+      };
+
+      critical = mkOption {
+        type = int;
+        default = 10;
+        description = "Logitech tile: capacity (%) at or below this turns the tile red (critical).";
+      };
+    };
+
     todoLists = mkOption {
       type = listOf str;
       default = [ config.home.mine.todoman.defaultList ];
@@ -868,6 +892,91 @@ in
             main()
       '';
 
+      logitechScript = pkgs.writers.writePython3Bin "logitech-status" { } ''
+        import html
+        import json
+        import re
+        import subprocess
+        import sys
+        import time
+
+        SOLAAR = "${getExe osConfig.programs.solaar.package}"
+        WARNING = ${toString cfg.logitechTile.warning}
+        CRITICAL = ${toString cfg.logitechTile.critical}
+        INTERVAL = 600  # 10 min
+
+        # `solaar show`: "  1: MX Keys" behind a receiver, "MX Keys" at the start
+        # of the line if connected directly (Bluetooth, cable)
+        DEVICE = re.compile(r"^(?:  \d+: )?(\S.*)$")
+        BATTERY = re.compile(r"^\s+Battery: (\d+)%.*?, (?:BatteryStatus\.)?(\w+)")
+        CHARGING = ("RECHARGING", "SLOW_RECHARGE", "ALMOST_FULL", "FULL")
+
+
+        def read(known):
+            """{device: (name, level, status)}, None if solaar failed."""
+            try:
+                run = subprocess.run(
+                    [SOLAAR, "show"], capture_output=True, text=True, timeout=120
+                )
+            except subprocess.TimeoutExpired:
+                print("solaar show timed out", file=sys.stderr)
+                return None
+            if run.returncode != 0:
+                if "No supported device found" in run.stderr:
+                    return {}
+                print(run.stderr, file=sys.stderr)
+                return None
+
+            devices = {}
+            key = name = None
+            for line in run.stdout.splitlines():
+                device = DEVICE.match(line)
+                battery = BATTERY.match(line)
+                if device:
+                    key, name = line, device.group(1)
+                elif battery:
+                    devices[key] = (name, int(battery.group(1)), battery.group(2))
+                elif "offline" in line and key in known:
+                    # asleep or switched off: the last level still holds
+                    devices.setdefault(key, known[key])
+            return devices
+
+
+        def tile(devices):
+            low = [
+                level for _, level, status in devices.values()
+                if level <= WARNING and status not in CHARGING
+            ]
+            if not low:
+                return {"text": "", "tooltip": ""}
+            rows = [
+                f"{html.escape(name)}: {level}%"
+                + (" (charging)" if status in CHARGING else "")
+                for name, level, status in sorted(
+                    devices.values(), key=lambda device: device[1]
+                )
+            ]
+            return {
+                "text": f"LOGI {min(low)}",
+                "tooltip": "\n".join(rows),
+                "class": ["critical" if min(low) <= CRITICAL else "warning"],
+            }
+
+
+        def main():
+            known = {}
+            while True:
+                devices = read(known)
+                if devices is not None:
+                    known = devices
+                print(json.dumps(tile(known)), flush=True)
+                time.sleep(INTERVAL)
+
+
+        if __name__ == "__main__":
+            main()
+      '';
+
       cpuScript = pkgs.writeShellScriptBin "cpu-status" ''
         set -euo pipefail
 
@@ -1101,6 +1210,7 @@ in
         cmd = getExe backupScript;
         interval = 2; # 2 sec, a progress line arrives every 10 sec
       });
+      logitechPublisher = mkStreamPublisher "logitech" (getExe logitechScript);
       cpuPublisher = mkStreamPublisher "cpu" (getExe cpuScript);
       memPublisher = mkStreamPublisher "mem" (getExe memScript);
       volumePublisher = mkStreamPublisher "volume" (getExe volumeScript);
@@ -1112,6 +1222,7 @@ in
       home.packages = mkIf config.programs.waybar.enable (
         [ pkgs.playerctl pkgs.wttrbar citySetterScript weatherScript diskScript networkScript cpuScript memScript volumeScript micScript ]
         ++ optional cfg.backupTile.enable backupScript
+        ++ optional cfg.logitechTile.enable logitechScript
       );
 
       systemd.user.targets."waybar-publishers" = mkIf config.programs.waybar.enable {
@@ -1135,6 +1246,9 @@ in
         }
         // lib.optionalAttrs cfg.backupTile.enable {
           "waybar-backup" = mkPublisherUnit "backup" backupPublisher;
+        }
+        // lib.optionalAttrs cfg.logitechTile.enable {
+          "waybar-logitech" = mkPublisherUnit "logitech" logitechPublisher;
         }
         // lib.optionalAttrs config.programs.todoman.enable {
           "waybar-todo" = mkPublisherUnit "todo" todoPublisher;
@@ -1180,6 +1294,9 @@ in
                 "custom/network"
                 "bluetooth"
                 "battery"
+              ]
+              ++ optional cfg.logitechTile.enable "custom/logitech"
+              ++ [
                 "custom/todo"
                 "custom/volume"
                 "custom/microphone"
@@ -1253,6 +1370,14 @@ in
 
             "custom/backup" = mkIf cfg.backupTile.enable {
               exec = "${getExe ipcSubscribe} ${sockPath "backup"}";
+              return-type = "json";
+              format = "{}";
+              hide-empty-text = true;
+              tooltip = true;
+            };
+
+            "custom/logitech" = mkIf cfg.logitechTile.enable {
+              exec = "${getExe ipcSubscribe} ${sockPath "logitech"}";
               return-type = "json";
               format = "{}";
               hide-empty-text = true;
@@ -1453,6 +1578,7 @@ in
           #custom-disk,
           #custom-network,
           #bluetooth,
+          #custom-logitech,
           #custom-volume,
           #custom-microphone,
           #battery,
@@ -1525,6 +1651,10 @@ in
               background: #${base01-hex};
               color: @theme_text_color;
           }
+
+          /* logitech battery: only shown when low */
+          #custom-logitech.warning  { background: @yellow_1; color: #${base00-hex}; }
+          #custom-logitech.critical { background: @red_1;    color: #${base00-hex}; }
 
           /* todo: default gray, yellow if something's due today, red if overdue */
           #custom-todo.warning  { background: @yellow_1; color: #${base00-hex}; }
