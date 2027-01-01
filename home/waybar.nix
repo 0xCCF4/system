@@ -144,7 +144,8 @@ in
         defaultText = literalExpression "osConfig.programs.solaar.enable";
         description = ''
           Show a tile while the battery of a Logitech device is low, read with
-          solaar. Hidden otherwise, and while the device charges.
+          solaar. Hidden otherwise, and while the device charges. Read every hour
+          and when a Logitech USB device is plugged in or removed.
         '';
       };
 
@@ -915,7 +916,9 @@ in
       logitechScript = pkgs.writers.writePython3Bin "logitech-status" { } ''
         import html
         import json
+        import os
         import re
+        import select
         import subprocess
         import sys
         import time
@@ -923,7 +926,15 @@ in
         SOLAAR = "${getExe osConfig.programs.solaar.package}"
         WARNING = ${toString cfg.logitechTile.warning}
         CRITICAL = ${toString cfg.logitechTile.critical}
-        INTERVAL = 600  # 10 min
+        UDEVADM = (
+            "${getExe' pkgs.systemd "udevadm"}"
+        )
+        # each read queries the devices over the receiver, which the mouse shares
+        INTERVAL = 3600  # 1 h
+        SETTLE = 5  # s without USB events before reading after a (un)plug
+
+        # udev property of a USB device: PRODUCT=<vendor>/<product>/<version>
+        LOGITECH = re.compile(rb"^PRODUCT=46d/", re.M)
 
         # `solaar show`: "  1: MX Keys" behind a receiver, "MX Keys" at the start
         # of the line if connected directly (Bluetooth, cable)
@@ -983,14 +994,37 @@ in
             }
 
 
+        def wait(events):
+            """Until INTERVAL passed or a Logitech USB device came or went."""
+            deadline = time.monotonic() + INTERVAL
+            seen = b""
+            while (left := deadline - time.monotonic()) > 0:
+                if not select.select([events], [], [], left)[0]:
+                    return
+                chunk = os.read(events.fileno(), 65536)
+                if not chunk:
+                    sys.exit("udevadm monitor ended")  # systemd restarts us
+                seen += chunk
+                if LOGITECH.search(seen):
+                    deadline = time.monotonic() + SETTLE
+
+
         def main():
+            # before the first read, so that no change is missed
+            monitor = subprocess.Popen(
+                [
+                    UDEVADM, "monitor", "--udev", "--property",
+                    "--subsystem-match=usb/usb_device",
+                ],
+                stdout=subprocess.PIPE,
+            )
             known = {}
             while True:
                 devices = read(known)
                 if devices is not None:
                     known = devices
                 print(json.dumps(tile(known)), flush=True)
-                time.sleep(INTERVAL)
+                wait(monitor.stdout)
 
 
         if __name__ == "__main__":
