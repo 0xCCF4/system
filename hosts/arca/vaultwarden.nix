@@ -212,6 +212,9 @@ in
     # --- TLS and the proxy on the host ----------------------------------------------------
     services.caddy = {
       enable = true;
+      globalConfig = ''
+        auto_https disable_certs
+      '';
       virtualHosts.${cfg.domain} = {
         serverAliases = [ cfg.vlanDomain ];
         useACMEHost = cfg.domain;
