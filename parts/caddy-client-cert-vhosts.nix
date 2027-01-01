@@ -253,6 +253,13 @@ in
           # 4 + 5: the fingerprint headers, per block
           delete_headers = ["X-Client-Cert-Fp", "X_Client_Cert_Fp"]
           set_header = "X-Client-Cert-Fp"
+          # empty without a certificate, caddy's fingerprint alone is the SHA-256 of nothing then
+          fingerprint_map = {
+              "source": "{http.request.tls.client.serial}:{http.request.tls.client.fingerprint}",
+              "destinations": ["{client_cert_fp}"],
+              "mappings": [{"input_regexp": "^[0-9]+:([0-9a-f]{64})$", "outputs": ["$" + "{1}"]}],
+              "defaults": [""],
+          }
 
 
           def collect(node, acc):
@@ -261,6 +268,8 @@ in
                   if handler == "headers":
                       for header in (node.get("request") or {}).get("delete") or []:
                           acc["delete"].add(header)
+                  elif handler == "map":
+                      acc["map"].append({k: node.get(k) for k in ("source", "destinations", "mappings", "defaults")})
                   elif handler == "reverse_proxy":
                       request = (node.get("headers") or {}).get("request") or {}
                       for header, values in (request.get("set") or {}).items():
@@ -284,7 +293,7 @@ in
                       hosts.extend(matcher.get("host") or [])
                   hostname = hosts[0] if len(hosts) == 1 else None
                   entry = want.get(hostname) if hostname else None
-                  acc = {"delete": set(), "set": {}}
+                  acc = {"delete": set(), "set": {}, "map": []}
                   collect(block.get("handle") or [], acc)
                   deleted = [header for header in delete_headers if header in acc["delete"]]
                   forwarded = set_header in acc["set"]
@@ -300,11 +309,11 @@ in
                                   + label + " must set header_up " + set_header + " on its"
                                   + " reverse proxy (clientCert.forward), but no reverse_proxy"
                                   + " handler sets it")
-                      elif acc["set"][set_header] != ["{http.request.tls.client.fingerprint}"]:
+                      elif acc["set"][set_header] != ["{client_cert_fp}"] or acc["map"] != [fingerprint_map]:
                           problem("route " + entry["route"] + ": " + heading + " block for "
                                   + label + " must set header_up " + set_header + " to"
-                                  + " {http.request.tls.client.fingerprint}, got "
-                                  + str(acc["set"][set_header]))
+                                  + " {client_cert_fp}, mapped from the certificate serial, got "
+                                  + str(acc["set"][set_header]) + " " + str(acc["map"]))
                   elif deleted or forwarded:
                       owner = ("route " + entry["route"] + ": ") if entry else ""
                       problem(owner + heading + " block for " + label + " must not touch the"

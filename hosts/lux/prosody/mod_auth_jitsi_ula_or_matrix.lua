@@ -12,7 +12,7 @@
 --   2. only with `jitsi_client_cert_auth = true`: the connection presented a TLS client
 --      certificate that our own CA signed. The outer caddy runs `client_auth
 --      verify_if_given` against that CA and sets
---      `X-Client-Cert-Fp: {http.request.tls.client.fingerprint}` on the upstream hop,
+--      `X-Client-Cert-Fp` to its fingerprint on the upstream hop (service_caddy_proxy.nix),
 --      which is empty without a certificate and only non-empty for a verified one
 --      (caddy aborts the handshake otherwise). A well-formed value is 64 hex digits; or
 --   3. it carries a JWT (Element's "openidtoken-jwt" widget auth, ?token=... on the
@@ -122,10 +122,14 @@ local function is_trusted(session)
     return false;
 end
 
+-- caddy's fingerprint placeholder without a client certificate: the SHA-256 of nothing
+local no_cert_fp = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 -- 64 hex digits, case-insensitive. Empty, truncated, non-hex and comma-joined (two header
--- lines, see above) values are all rejected, so a malformed header cannot authorise.
+-- lines, see above) values and no_cert_fp are all rejected, so they cannot authorise.
 local function is_fingerprint(value)
-    return type(value) == "string" and #value == 64 and value:match("^%x+$") ~= nil;
+    return type(value) == "string" and #value == 64 and value:match("^%x+$") ~= nil
+        and value:lower() ~= no_cert_fp;
 end
 
 -- copy the forwarded fingerprint of a verifying TLS client certificate onto the session

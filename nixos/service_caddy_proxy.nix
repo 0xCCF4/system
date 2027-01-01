@@ -237,7 +237,7 @@ in
                 default = false;
                 description = ''
                   Add `X-Client-Cert-Fp` to the upstream request
-                  (`{http.request.tls.client.fingerprint}`). Inbound copies of
+                  (`{http.request.tls.client.fingerprint}`, empty without a certificate). Inbound copies of
                   both header spellings are deleted first. Emitted by the module,
                   because `header_up` belongs to the reverse proxy directive.
                 '';
@@ -482,7 +482,7 @@ in
           matcherPrefix = optionalString (matcher != "") "${matcher} ";
         in
         if clientAuth != null && clientAuth.forward
-        then "reverse_proxy ${matcherPrefix}${upstream} {\n  header_up X-Client-Cert-Fp {http.request.tls.client.fingerprint}\n}"
+        then "reverse_proxy ${matcherPrefix}${upstream} {\n  header_up X-Client-Cert-Fp {client_cert_fp}\n}"
         else "reverse_proxy ${matcherPrefix}${upstream}";
 
       # Comes first in every Anubis site block, so the first matching
@@ -580,14 +580,15 @@ in
           clientAuth.groups;
 
       # The `verify_if_given` policy accepts requests that present no
-      # certificate, so the protected paths need a gate. The fingerprint
-      # placeholder is empty without a certificate. A certificate of any group
+      # certificate, so the protected paths need a gate: only a request with a
+      # certificate has a serial number. Not the fingerprint, without a certificate
+      # that is the SHA-256 of nothing (e3b0c442...), not empty. A certificate of any group
       # passes the handshake, so the group check runs at HTTP level.
       clientCertGate = clientAuth:
         optionalString (clientAuth.onlyPaths != [ ]) ''
           @client_cert_missing {
             path ${concatStringsSep " " clientAuth.onlyPaths}
-            expression {http.request.tls.client.fingerprint} == ""
+            not vars_regexp {http.request.tls.client.serial} ^[0-9]+$
           }
           respond @client_cert_missing 403
         ''
@@ -601,9 +602,14 @@ in
 
       # Prosody turns `-` into `_` in request-header keys, so both spellings
       # arrive as the same header upstream. Delete an inbound copy before the
-      # proxy. If the fingerprint placeholder is empty, a client cannot smuggle
-      # its own value.
+      # proxy, a client cannot smuggle its own value. {client_cert_fp} is the fingerprint,
+      # or empty without a certificate: caddy's own placeholder is then the SHA-256 of
+      # nothing, which looks like a real one.
       clientCertForward = ''
+        map {http.request.tls.client.serial}:{http.request.tls.client.fingerprint} {client_cert_fp} {
+          ~^[0-9]+:([0-9a-f]{64})$ "''${1}"
+          default ""
+        }
         request_header -X-Client-Cert-Fp
         request_header -X_Client_Cert_Fp
       '';
