@@ -337,8 +337,23 @@ in
         # persistent_workspaces = { "*" = 10; };
       };
 
+      # The todo tooltip may fill the narrowest connected monitor; longer summaries
+      # are shortened. The script asks Hyprland for the monitors on every run.
+      todoTooltip = {
+        charWidth = 9; # px per character, rounded up (14px Fira Code is ~8.4)
+        margin = 40; # px kept free for tooltip padding and border
+        fallbackWidth = 70; # characters, when Hyprland cannot be queried
+      };
+
       todoScript = pkgs.writeShellScriptBin "todo-status" ''
-        ${getExe config.programs.todoman.package} --porcelain list ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.todoLists} | ${getExe pkgs.jq} -c '
+        # Logical width: pixels / scale, with the sides swapped on a rotated monitor.
+        maxWidth="$(${hyprctl} monitors -j 2>/dev/null | ${getExe pkgs.jq} -r '
+          map((if .transform % 2 == 1 then .height else .width end) / .scale) | min
+          | (. - ${toString todoTooltip.margin}) / ${toString todoTooltip.charWidth} | floor
+        ' 2>/dev/null)"
+        [[ "$maxWidth" =~ ^[1-9][0-9]*$ ]] || maxWidth=${toString todoTooltip.fallbackWidth}
+
+        ${getExe config.programs.todoman.package} --porcelain list ${lib.concatMapStringsSep " " lib.escapeShellArg cfg.todoLists} | ${getExe pkgs.jq} -c --argjson max_width "$maxWidth" '
           # One line per todo, with the same columns as `todo list --sort deadline`
           # (parts/patches/todoman-sort-deadline.patch): "[ ] <id> <prio> <due> <summary>
           # @list", ids right-aligned and due dates padded to one common width. Padding
@@ -353,6 +368,8 @@ in
           def plain:
             gsub("<[^>]*>"; "")
             | gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&amp;"; "&");
+
+          def truncate(n): if length > n then .[:n - 1] + "…" else . end;
 
           def prio: (.priority // 0);
           def prio_rank: if prio == 0 then 999 else prio end;
@@ -378,7 +395,7 @@ in
             . as $t
             | ($t | prio_marker) as $prio
             | ($t | due_text | pad_right($duew)) as $due
-            | (if $t.completed then "[X] " else "[ ] " end)
+            | ((if $t.completed then "[X] " else "[ ] " end)
             + ($t.id | tostring | pad_left($idw)) + " "
             + $prio + " "
             + (if $t.due == null then $due
@@ -386,13 +403,16 @@ in
                elif $t.due < now + 86400 then span("${config.lib.stylix.colors.base0A-hex}"; $due)
                else $due end)
             + " "
-            + (if $t.recurring then "\u27f3" else "" end)
-            + ($t.summary | esc)
-            + (if $t.list == null then "" else " @" + ($t.list | esc) end)
+            + (if $t.recurring then "\u27f3" else "" end)) as $before
+            | ((if $t.list == null then "" else " @" + ($t.list | esc) end)
             + (if ($t.percent // 0) > 0 then " (\($t.percent)%)" else "" end)
             + (if ($t.categories // [] | length) > 0
                then " [" + ($t.categories | map(esc) | join(", ")) + "]"
-               else "" end);
+               else "" end)) as $after
+            # Only the summary gives way, down to a readable minimum.
+            | ([$max_width - ($before + $after | plain | length), 20] | max) as $room
+            # No-break spaces: GTK would otherwise wrap the line at 70 characters.
+            | $before + ($t.summary | truncate($room) | gsub(" "; sp) | esc) + $after;
 
           def due_day: .due | localtime | strftime("%Y-%m-%d");
 
@@ -411,7 +431,7 @@ in
               ($upcomingItems | map(fmt_line($idw; $duew))),
               ($undatedItems | map(fmt_line($idw; $duew)))
             ] as $groups
-          | ($groups | map(map(plain | length)) | add | (if length > 0 then max else 0 end)) as $width
+          | ($groups | map(map(plain | length)) | add | (if length > 0 then max else 0 end) | [., $max_width] | min) as $width
           | {
               text: (
                 if ($startable | length) == 0 then
