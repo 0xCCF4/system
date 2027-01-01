@@ -9,6 +9,7 @@ with lib;
 # Vaultwarden, private: reachable as https://vault.<domain> from arca's LAN and that LAN's
 # VPN (the public name resolves to arca's LAN address, external/private), and from the
 # fleet over cloud-admin (their resolvers answer arca's ULA there, see `dns.extraNames`).
+# WireGuard peers without these resolvers (phones) use vlan.vault.<domain> (`vlanDomain`).
 #
 #   client --LAN IPv4 / cloud-admin ULA--> caddy on the host (TLS, ACME DNS-01) --ULA--> microVM `vault` (vaultwarden)
 #
@@ -51,6 +52,24 @@ in
       type = str;
       default = "vault.${domain}";
       description = "The name Vaultwarden is served on (the clients' server URL).";
+    };
+    vlanDomain = mkOption {
+      type = str;
+      default = "vlan.${cfg.domain}";
+      defaultText = literalExpression ''"vlan.''${domain}"'';
+      description = ''
+        Second name of the same server, publicly resolving to arca's cloud-admin ULA
+        (hosts/lux/powerdns.nix): for WireGuard peers without the fleet's resolver (phones).
+      '';
+    };
+    vlanAddress = mkOption {
+      type = str;
+      readOnly = true;
+      default = (noxa.lib.net.decompose (findFirst noxa.lib.net.ip6.check
+        (throw "arca has no IPv6 address in cloud-admin")
+        config.noxa.wireguard.interfaces.cloud-admin.deviceAddresses)).addressNoMask;
+      defaultText = literalExpression "arca's IPv6 address in cloud-admin";
+      description = "The AAAA record of `vlanDomain`.";
     };
     lanAddress = mkOption {
       type = str;
@@ -188,12 +207,13 @@ in
     mine.vm.guests.${vmName}.dns = false;
     mine.vm.networks.${vmName}.members = [ vmName "<ula>" "<host>" ];
 
-    noxa.wireguard.interfaces.cloud-admin.dns.extraNames = [ cfg.domain ];
+    noxa.wireguard.interfaces.cloud-admin.dns.extraNames = [ cfg.domain cfg.vlanDomain ];
 
     # --- TLS and the proxy on the host ----------------------------------------------------
     services.caddy = {
       enable = true;
       virtualHosts.${cfg.domain} = {
+        serverAliases = [ cfg.vlanDomain ];
         useACMEHost = cfg.domain;
         # Bitwarden clients send tokens in the query (the websocket's access_token, the
         # attachment downloads' token): not into the access log (as on lux, hosts/lux/caddy.nix)
@@ -281,6 +301,7 @@ in
       acceptTerms = true;
       defaults.email = "security@${domain}";
       certs.${cfg.domain} = {
+        extraDomainNames = [ cfg.vlanDomain ];
         keyType = "ec384";
         group = config.services.caddy.group;
         reloadServices = [ "caddy.service" ];

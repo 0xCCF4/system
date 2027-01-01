@@ -1,4 +1,4 @@
-{ ... }: {
+{ config, ... }: {
   imports = [
     ./wireguard_dns.nix
   ];
@@ -30,9 +30,17 @@
     };
 
     externalMembers = {
-      viator = {
+      viatorM = {
         gateway = "lux";
-        deviceAddresses = "10.1.1.5";
+        deviceAddresses = [
+          "10.1.1.5"
+          # derived from its former name "viator", still configured on the device
+          (config.noxa.ula.addressFor config.noxa.wireguard.cloud-admin.networkAddress6 "viator")
+        ];
+      };
+      viatorJ = {
+        gateway = "lux";
+        deviceAddresses = "10.1.1.6";
       };
     };
   };

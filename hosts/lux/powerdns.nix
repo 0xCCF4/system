@@ -186,7 +186,10 @@ with lib;
             AAAA = [ config.containers.caddy.localAddress6 ];
           };
           # Vaultwarden on arca (hosts/arca/vaultwarden.nix)
-          vault.A = [ self.nixosConfigurations.arca.config.mine.services.vaultwarden.lanAddress ];
+          vault = {
+            A = [ self.nixosConfigurations.arca.config.mine.services.vaultwarden.lanAddress ];
+            subdomains.vlan.AAAA = [ self.nixosConfigurations.arca.config.mine.services.vaultwarden.vlanAddress ];
+          };
           poll = {
             A = [ config.mine.info.public.ipv4 ];
             AAAA = [ config.containers.caddy.localAddress6 ];
